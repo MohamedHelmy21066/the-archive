@@ -1606,7 +1606,7 @@
 
 <script type="module">
 import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js";
-import { getFirestore, doc, getDoc, setDoc } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js";
+import { getFirestore, doc, getDoc, setDoc, runTransaction } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js";
 
 const firebaseConfig = {
   apiKey: "AIzaSyCPfUxK3YcGD8orPtG2ji7AOD7bfclzq1s",
@@ -2076,13 +2076,23 @@ const itemsDocRef = doc(db, "tracker", "items");
     return {items: lib.items, categories: (lib.categories && lib.categories.movie && lib.categories.tv) ? lib.categories : null, filterOrder: (lib.filterOrder && lib.filterOrder.movie && lib.filterOrder.tv) ? lib.filterOrder : null};
   }
 
-  function syProblem(library){
+  let syLastErr = null;
+  function syProblem(library, err){
     syFailing = true;
-    if(!syNoteShown){ syNoteShown = true; showToast('Weak connection — your changes are saved on this device and will sync automatically'); }
+    if(err){ syLastErr = {code: String(err.code || ''), msg: String(err.message || err), t: Date.now()}; try{ console.error('sync failed', err); }catch(e){} }
+    if(!syNoteShown){
+      syNoteShown = true;
+      const code = err && err.code, msg = String((err && err.message) || '');
+      if(code === 'permission-denied') showToast('Cloud refused the save (permission denied) — saved on this device only');
+      else if(code === 'invalid-argument' || /exceeds|too large|size/i.test(msg)) showToast('Library too big for the cloud save — saved on this device only');
+      else showToast('Weak connection — your changes are saved on this device and will sync automatically');
+    }
     clearTimeout(syTimers[library]);
     syTimers[library] = setTimeout(() => syReconcile(library, true), 20000);
   }
   function syBackOnline(){
+    syLastErr = null;
+    try{ localStorage.setItem(`${STORAGE_KEY}-sync-ok`, String(Date.now())); }catch(e){}
     if(syFailing){ syFailing = false; syNoteShown = false; showToast('Back online — your changes are synced'); }
   }
 
@@ -2092,14 +2102,36 @@ const itemsDocRef = doc(db, "tracker", "items");
     if(!st) return;
     syBusy[library] = true;
     const seq = dirtySeq[library];
-    const saved = {items: st.items, categories: st.categories, filterOrder: st.filterOrder};
+    let saved = null, pulled = false;
     try{
-      await syWithTimeout(setDoc(itemsDocRef, library === 'arabic' ? {arabicArchive: saved} : saved, {merge: true}), 20000);
+      // read -> merge -> write as ONE atomic step: anything another device uploaded since we last looked is merged in
+      // first, so this upload can never overwrite it. The merge is applied to the live data synchronously (no waiting
+      // in between), and the upload is a frozen private copy, so ticks made while it is in flight are never recorded
+      // as "already in the cloud".
+      await syWithTimeout(runTransaction(db, async tx => {
+        const snap = await tx.get(itemsDocRef);
+        const data = snap.exists() ? snap.data() : null;
+        const cloudLib = data ? storedLibrary(data, library) : null;
+        if(cloudLib && Array.isArray(cloudLib.items)){
+          const local = {items: st.items, categories: st.categories, filterOrder: st.filterOrder};
+          const merged = syMerge(syReadBase(library), local, syCloudShape(cloudLib));
+          if(syStable(merged) !== syStable(local)){
+            bkMaybe(library, 'before a sync', 20 * 60 * 1000);      // copies the data immediately, before it changes
+            syApply(st, merged);
+            try{ localStorage.setItem(`${STORAGE_KEY}-${library}`, JSON.stringify({items: st.items, categories: st.categories, filterOrder: st.filterOrder})); }catch(e){}
+            pulled = true;
+          }
+        }
+        saved = JSON.parse(JSON.stringify({items: st.items, categories: st.categories, filterOrder: st.filterOrder}));
+        tx.set(itemsDocRef, library === 'arabic' ? {arabicArchive: saved} : saved, {merge: true});
+      }), 20000);
+      if(pulled) syAfterMerge(library);
       syWriteBase(library, saved);
       if(seq === dirtySeq[library]) syClearDirty(library);
       syBackOnline();
     }catch(e){
-      syProblem(library);
+      if(pulled) syAfterMerge(library);
+      syProblem(library, e);
     }finally{
       syBusy[library] = false;
       if(syAgain[library]){ syAgain[library] = false; sySync(library); }
@@ -2125,13 +2157,20 @@ const itemsDocRef = doc(db, "tracker", "items");
     for(let i = 0; i < 40 && !st; i++){ await new Promise(r => setTimeout(r, 50)); st = libraries[library]; }
     if(!st) return;
     if(!cloudLib || !Array.isArray(cloudLib.items)){ if(syIsDirty(library)) sySync(library); return; }
-    const local = {items: st.items, categories: st.categories, filterOrder: st.filterOrder};
     const cloud = syCloudShape(cloudLib);
-    const before = syStable(local);
-    const merged = syMerge(syReadBase(library), local, cloud);
-    const mergedSig = syStable(merged);
+    const snapLocal = () => ({items: st.items, categories: st.categories, filterOrder: st.filterOrder});
+    let local = snapLocal();
+    let before = syStable(local);
+    let merged = syMerge(syReadBase(library), local, cloud);
+    let mergedSig = syStable(merged);
     if(mergedSig !== before){
       await bkMaybe(library, 'before a sync', 20 * 60 * 1000);
+      // you may have ticked something while the backup was being made: merge again from the CURRENT state,
+      // with no waiting between that merge and applying it, so a fresh tick can never be overwritten
+      local = snapLocal(); before = syStable(local);
+      merged = syMerge(syReadBase(library), local, cloud); mergedSig = syStable(merged);
+    }
+    if(mergedSig !== before){
       syApply(st, merged);
       try{ localStorage.setItem(`${STORAGE_KEY}-${library}`, JSON.stringify({items: st.items, categories: st.categories, filterOrder: st.filterOrder})); }catch(e){}
       syAfterMerge(library);
@@ -2184,7 +2223,8 @@ const itemsDocRef = doc(db, "tracker", "items");
   function persist(){
     const library = activeLibrary;
     // 1) on this device right now (survives closing the app a moment later)
-    try{ localStorage.setItem(`${STORAGE_KEY}-${library}`, JSON.stringify({items: state.items, categories: state.categories, filterOrder: state.filterOrder})); }catch(e){}
+    try{ localStorage.setItem(`${STORAGE_KEY}-${library}`, JSON.stringify({items: state.items, categories: state.categories, filterOrder: state.filterOrder})); }
+    catch(e){ if(!persist._warned){ persist._warned = true; showToast('This device is out of storage space — changes may not be kept'); } }
     // 2) remember it still has to reach the cloud, then upload shortly after
     dirtySeq[library]++; sySetDirty(library);
     clearTimeout(saveTimers[library]);
@@ -2192,6 +2232,9 @@ const itemsDocRef = doc(db, "tracker", "items");
   }
   // when the connection comes back or you return to the app, finish any pending upload and pick up changes from other devices
   window.addEventListener('online', () => { ['english', 'arabic'].forEach(l => { if(libraries[l] || l === activeLibrary) syReconcile(l, true); }); });
+  window.addEventListener('pagehide', () => {
+    ['english', 'arabic'].forEach(l => { if(syIsDirty(l) && (libraries[l] || l === activeLibrary)){ clearTimeout(saveTimers[l]); sySync(l); } });
+  });
   document.addEventListener('visibilitychange', () => {
     if(document.visibilityState === 'hidden'){
       ['english', 'arabic'].forEach(l => { if(syIsDirty(l) && (libraries[l] || l === activeLibrary)){ clearTimeout(saveTimers[l]); sySync(l); } });
@@ -5546,7 +5589,96 @@ const itemsDocRef = doc(db, "tracker", "items");
       ? rows.map(r => '<div class="bk-row"><div><b>' + fmt(r.t) + '</b><small>' + r.titles + ' titles · ' + (r.ticks || 0).toLocaleString() + ' episodes ticked · ' + escapeHtml(r.reason || '') + '</small></div><button type="button" class="sh-chip" data-bk="' + r.t + '">Restore</button></div>').join('')
       : '<div class="bk-empty">No backups yet. Tap &ldquo;Back up now&rdquo; to make the first one.</div>';
     shOpenSheet('<div class="sh-title">Backups</div><div class="sh-meta">Your library is copied automatically once a day, and right before anything from another device changes it. The newest ' + BK_KEEP + ' copies are kept on this device. If something ever looks wrong, restore an earlier copy.</div>' +
-      '<button type="button" class="yellow-btn sh-go" id="bkNow" style="margin-top:6px">Back up now</button><div class="sh-lbl">Saved copies on this device</div><div class="bk-list">' + list + '</div>');
+      syStatusHtml() +
+      '<div class="sh-lbl">Backup file (survives deleting the app)</div><div class="sh-meta">Saves a file you can keep in Files, iCloud or email. Importing it adds back any titles or ticked episodes this device is missing; it never removes anything.</div>' +
+      '<button type="button" class="yellow-btn sh-go" id="bkExport" style="margin-top:6px">Download backup file</button>' +
+      '<button type="button" class="yellow-btn sh-go" id="bkImport" style="margin-top:8px">Import backup file</button>' +
+      '<button type="button" class="yellow-btn sh-go" id="bkNow" style="margin-top:14px">Back up now</button><div class="sh-lbl">Saved copies on this device</div><div class="bk-list">' + list + '</div>');
+  }
+  function syStatusHtml(){
+    let ok = 0; try{ ok = +localStorage.getItem(`${STORAGE_KEY}-sync-ok`) || 0; }catch(e){}
+    const pending = ['english', 'arabic'].filter(l => syIsDirty(l));
+    const when = ok ? new Date(ok).toLocaleString(undefined, {weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit'}) : 'not yet on this device';
+    let h = '<div class="sh-lbl">Cloud sync</div><div class="sh-meta">Last confirmed upload: <b>' + when + '</b><br>' +
+      (pending.length ? '<b>Changes waiting to upload</b> (' + pending.join(', ') + ')' : 'Everything on this device is in the cloud');
+    if(syLastErr) h += '<br>Last problem: ' + escapeHtml((syLastErr.code || 'error') + ' — ' + syLastErr.msg.slice(0, 140));
+    try{
+      const bytes = new TextEncoder().encode(JSON.stringify(bkCollect().libraries)).length, kb = Math.round(bytes / 1024);
+      h += '<br>Cloud document size (approx.): <b>' + kb.toLocaleString() + ' KB</b> of a 1,024 KB limit' + (kb > 800 ? ' — <b>getting close to the limit</b>' : '');
+    }catch(e){}
+    h += '</div><button type="button" class="yellow-btn sh-go" id="bkSync" style="margin-top:6px">Sync now</button>';
+    return h;
+  }
+  function bkCollect(){
+    const out = {app: 'the-archive', version: 1, exportedAt: Date.now(), libraries: {}};
+    ['english', 'arabic'].forEach(l => {
+      const st = libraries[l] || (l === activeLibrary ? state : null);
+      const data = st ? {items: st.items, categories: st.categories, filterOrder: st.filterOrder} : loadFromLocalCache(l);
+      if(data && data.items && data.items.length) out.libraries[l] = JSON.parse(JSON.stringify(data));
+    });
+    return out;
+  }
+  async function bkExportFile(){
+    const payload = bkCollect();
+    if(!Object.keys(payload.libraries).length){ showToast('Nothing to back up yet'); return; }
+    const name = 'the-archive-backup-' + new Date().toISOString().slice(0, 10) + '.json';
+    const file = new File([JSON.stringify(payload)], name, {type: 'application/json'});
+    try{
+      if(navigator.canShare && navigator.canShare({files: [file]})){ await navigator.share({files: [file], title: 'The Archive backup'}); showToast('Backup file ready'); return; }
+    }catch(e){ if(e && e.name === 'AbortError') return; }
+    const a = document.createElement('a'); a.href = URL.createObjectURL(file); a.download = name;
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+    showToast('Backup file downloaded');
+  }
+  // add back what this device is missing: new titles, and the union of ticked episodes. Never removes or un-ticks anything.
+  function bkMergeInto(lib, data){
+    const st = libraries[lib] || (lib === activeLibrary ? state : null);
+    const cur = st || loadFromLocalCache(lib) || {items: [], categories: null, filterOrder: null};
+    const byId = new Map(cur.items.map(i => [i.id, i]));
+    let added = 0, ticks = 0;
+    data.items.forEach(src => {
+      if(!src || !src.id) return;
+      const hit = byId.get(src.id);
+      if(!hit){ cur.items.push(src); byId.set(src.id, src); added++; return; }
+      if(src.epw){
+        if(!hit.epw) hit.epw = {};
+        Object.keys(src.epw).forEach(sn => {
+          const a = epParse(hit.epw[sn]), b = epParse(src.epw[sn]), before = a.size;
+          b.forEach(n => a.add(n));
+          if(a.size > before){ ticks += a.size - before; hit.epw[sn] = epSerialize(a); }
+        });
+      }
+    });
+    if(data.categories){
+      if(!cur.categories) cur.categories = data.categories;
+      else ['movie', 'tv'].forEach(t => {
+        const have = new Set((cur.categories[t] || []).map(c => c.key));
+        (data.categories[t] || []).forEach(c => { if(!have.has(c.key)){ (cur.categories[t] = cur.categories[t] || []).push(c); } });
+      });
+    }
+    if(lib === activeLibrary) persist();
+    else{
+      try{ localStorage.setItem(`${STORAGE_KEY}-${lib}`, JSON.stringify({items: cur.items, categories: cur.categories, filterOrder: cur.filterOrder})); }catch(e){}
+      dirtySeq[lib]++; sySetDirty(lib); sySync(lib);
+    }
+    return {added, ticks};
+  }
+  function bkImportFile(){
+    const inp = document.createElement('input'); inp.type = 'file'; inp.accept = '.json,application/json';
+    inp.onchange = async () => {
+      const f = inp.files && inp.files[0]; if(!f) return;
+      let data; try{ data = JSON.parse(await f.text()); }catch(e){ showToast('That file could not be read'); return; }
+      const libs = data && data.libraries;
+      const names = libs && typeof libs === 'object' ? Object.keys(libs).filter(l => (l === 'english' || l === 'arabic') && libs[l] && Array.isArray(libs[l].items)) : [];
+      if(!names.length){ showToast('Not a valid Archive backup file'); return; }
+      if(!confirm('Add back anything missing from this backup file?\n\n' + names.map(l => l + ': ' + libs[l].items.length + ' titles').join('\n') + '\n\nNothing on this device will be removed or un-ticked.')) return;
+      let added = 0, ticks = 0;
+      for(const l of names){ await bkSave(l, 'before importing a file'); const r = bkMergeInto(l, libs[l]); added += r.added; ticks += r.ticks; }
+      shCloseSheet(); renderFilters(); renderGrid(); renderStats();
+      showToast('Imported: ' + added + ' titles and ' + ticks + ' episode ticks added back');
+    };
+    inp.click();
   }
   async function restoreBackup(t){
     const snap = await bkGet(t);
@@ -5562,6 +5694,7 @@ const itemsDocRef = doc(db, "tracker", "items");
     showToast('Backup restored');
   }
   setTimeout(() => bkMaybe(activeLibrary, 'daily backup', 6 * 3600 * 1000), 8000);
+  try{ if(navigator.storage && navigator.storage.persist) navigator.storage.persist(); }catch(e){}
 
   // ---------- Upcoming episodes ----------
   function shDayDiff(dateStr){
@@ -5632,6 +5765,9 @@ const itemsDocRef = doc(db, "tracker", "items");
       togglePin(t, k); openPicker(); shEl('shSheetBody').scrollTop = sc; return;
     }
     if(e.target.closest('#pkDone')){ shCloseSheet(); return; }
+    if(e.target.closest('#bkExport')){ bkExportFile(); return; }
+    if(e.target.closest('#bkImport')){ bkImportFile(); return; }
+    if(e.target.closest('#bkSync')){ showToast('Syncing…'); syReconcile(activeLibrary, true).then(() => setTimeout(openBackups, 1500)); return; }
     if(e.target.closest('#bkNow')){ bkSave(activeLibrary, 'saved by you').then(() => { showToast('Backup saved'); openBackups(); }); return; }
     const rb = e.target.closest('[data-bk]');
     if(rb){ restoreBackup(+rb.dataset.bk); return; }

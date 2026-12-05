@@ -1,12 +1,12 @@
 // The Archive — service worker. Bump CACHE_VERSION to force a fresh app shell.
-const CACHE_VERSION = 'archive-v18';
+const CACHE_VERSION = 'archive-v19';
 const SHELL = ['./', './index.html', './manifest.webmanifest', './icons/icon-192.png', './icons/icon-512.png', './icons/apple-touch-icon.png'];
 const IMG_CACHE = 'archive-images-v1';
 const IMG_MAX = 2500;
 let imgPuts = 0;
 
 self.addEventListener('install', e => {
-  e.waitUntil(caches.open(CACHE_VERSION).then(c => c.addAll(SHELL)).then(() => self.skipWaiting()));
+  e.waitUntil(caches.open(CACHE_VERSION).then(c => Promise.all(SHELL.map(u => c.add(u).catch(() => null)))).then(() => self.skipWaiting()));
 });
 self.addEventListener('activate', e => {
   e.waitUntil(
