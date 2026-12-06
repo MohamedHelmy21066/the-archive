@@ -3086,11 +3086,29 @@ const itemsDocRef = doc(db, "tracker", "items");
     return c ? c.label : key;
   }
 
+  const EP_WATCHED_CATS = ['finished', 'favourite', 'up_to_date', 'stopped'];
   function changeCategory(id, newCat){
     const item = state.items.find(i => i.id === id);
     if(!item || item.category === newCat) return;
+    // Moving a show back out of Finished / Favourites / Up to date / Stopped into a "not watched yet" category (Haven't
+    // started, Next in line, or one of yours): the ticks that the earlier move added for you are taken back. Ticks you made
+    // yourself are never removed silently — you're asked first, and Cancel keeps them.
+    let clearTicks = false;
+    if(item.type === 'tv' && EP_WATCHED_CATS.includes(item.category) && !EP_WATCHED_CATS.includes(newCat)){
+      const n = epTickedCount(item);
+      if(n > 0){
+        if(item.epAuto) clearTicks = true;
+        else clearTicks = confirm('Clear the ' + n + ' episodes marked as watched for "' + item.title + '"?\n\nOK = clear them (back to nothing watched)\nCancel = move it and keep them');
+      }
+    }
     pushUndo();
     item.category = newCat;
+    if(clearTicks){
+      const specials = item.epw && item.epw['0'];          // specials (season 0) were never part of the automatic ticking
+      item.epw = {};
+      if(specials) item.epw['0'] = specials;
+      delete item.epAuto;
+    }
     if(item.type === 'tv' && ['finished', 'favourite', 'up_to_date'].includes(newCat) && epTickedCount(item) === 0) epMarkAllAired(item);
     if(newCat !== 'favourite' && item.rank){
       // A rank badge only means something inside Favourites — clear it once
@@ -3118,7 +3136,7 @@ const itemsDocRef = doc(db, "tracker", "items");
     renderFilters();
     renderGrid();
     renderStats();
-    showToast(`Moved "${item.title}" to ${labelForCat(item.type, newCat)}`);
+    showToast(`Moved "${item.title}" to ${labelForCat(item.type, newCat)}` + (clearTicks ? ' and cleared its watched episodes' : ''));
     machineLog(`Moved "${item.title}" → ${labelForCat(item.type, newCat)}.`);
   }
 
@@ -3829,6 +3847,7 @@ const itemsDocRef = doc(db, "tracker", "items");
   }
   function epGet(item, s){ return epParse(item.epw && item.epw[s]); }
   function epPut(item, s, set){
+    delete item.epAuto;                       // you ticked or unticked something yourself, so these ticks are yours now
     if(!item.epw) item.epw = {};
     if(set.size) item.epw[s] = epSerialize(set); else delete item.epw[s];
   }
@@ -3871,14 +3890,19 @@ const itemsDocRef = doc(db, "tracker", "items");
     if(!item.tmdbId) return;
     const d = await epLoadShow(item);
     if(!d || !d.seasons) return;
+    // the show may have been moved away again, or ticked by hand, while its details were loading: then do nothing
+    if(!['finished', 'favourite', 'up_to_date'].includes(item.category) || epTickedCount(item) > 0) return;
     const lim = epLim(item);
+    const specials = item.epw && item.epw['0'];
     item.epw = {};
+    if(specials) item.epw['0'] = specials;
     d.seasons.forEach(s => {
       if(s.season_number > 0){
         const n = epAired(s.season_number, s.episode_count || 0, lim);
         if(n > 0) item.epw[s.season_number] = '1-' + n;
       }
     });
+    item.epAuto = true;                       // remembered, so moving the show back can take these ticks back
     persist();
     renderStats();
   }
@@ -5471,10 +5495,23 @@ const itemsDocRef = doc(db, "tracker", "items");
       if(activeLibrary === lib && document.body.dataset.screen === 'profile') renderProfile();
     });
   }
+  // every title of one type, grouped in the same category order as the Shows / Movies screen (not by what you touched last)
+  function shInCategoryOrder(type){
+    const out = [], seen = new Set();
+    // the "not watched yet" category always leads (Haven't started for shows, Unwatched for movies); the rest follow in your category order
+    const first = type === 'tv' ? 'havent_started' : 'unwatched';
+    const keys = orderedFiltersForType(type).map(c => c.key).filter(k => k !== 'all');
+    if(keys.includes(first)) keys.splice(keys.indexOf(first), 1), keys.unshift(first);
+    keys.forEach(key => {
+      state.items.forEach(i => { if(i.type === type && i.category === key){ out.push(i); seen.add(i.id); } });
+    });
+    state.items.forEach(i => { if(i.type === type && !seen.has(i.id)) out.push(i); });   // a title whose category no longer exists goes last
+    return out;
+  }
   function renderProfile(){
     const host = shEl('profileBody');
     const all = state.items;
-    const tv = all.filter(i => i.type === 'tv'), mv = all.filter(i => i.type === 'movie');
+    const tv = shInCategoryOrder('tv'), mv = shInCategoryOrder('movie');
     const fin = all.filter(i => i.category === 'finished').length;
     // categories the user chose to show on Profile (in the order they were added)
     const pinned = [];
