@@ -1148,6 +1148,7 @@
   .sh-meta{ font:500 14px var(--font-body); color:#666; margin:4px 0 8px; }
   .sh-over{ font:400 14px/1.45 var(--font-body); color:#333; display:-webkit-box; -webkit-line-clamp:6; -webkit-box-orient:vertical; overflow:hidden; }
   .sh-lbl{ font:700 13px var(--font-display); letter-spacing:.08em; text-transform:uppercase; color:#777; margin:18px 0 8px; }
+  .sh-warn{ font:500 14px var(--font-body); color:#7a1a1a; background:#fdecea; border-radius:10px; padding:10px 12px; margin:10px 0 4px; }
   .sh-chips{ display:flex; flex-wrap:wrap; gap:8px; }
   .sh-chip{ border:0; background:#f0f0f0; border-radius:999px; padding:11px 16px; font:700 14px var(--font-display); cursor:pointer; color:#000; }
   .sh-chip:hover, .sh-chip.on{ background:var(--gold); }
@@ -1816,7 +1817,7 @@ const itemsDocRef = doc(db, "tracker", "items");
     const label = libraryMeta[library].tabLabel;
     if(!confirm(`Re-fetch all ${items.length} titles in ${label} using its language? Titles already in that language are unaffected. This can take a minute or two.`)) return;
 
-    pushUndo(); // one snapshot covers the whole bulk refresh — Undo reverts all of it at once
+    const undoEntry = pushUndo({manual: true}); // one entry covers the whole bulk refresh — Undo reverts all of it at once
 
     refreshingTitles = true;
     const btn = document.getElementById('refreshTitlesBtn');
@@ -1871,6 +1872,7 @@ const itemsDocRef = doc(db, "tracker", "items");
     refreshingTitles = false;
     btn.disabled = false;
     btn.textContent = originalLabel;
+    if(activeLibrary === library) undoEntry.after = snapshotState();
     if(activeLibrary === library){
       persist();
       renderGrid();
@@ -1914,7 +1916,7 @@ const itemsDocRef = doc(db, "tracker", "items");
   const syDirtyKey = k => `${STORAGE_KEY}-dirty-${k}`;
   const dirtySeq = {english: 0, arabic: 0, meta: 0};
   const syBusy = {}, syAgain = {}, syTimers = {};
-  let syNoteShown = false, syFailing = false, syLastResume = 0, syCloudP = null;
+  let syNoteShown = false, syFailing = false, syLastResume = 0, syCloudP = null, syCloudAskedAt = 0;
 
   function syStable(v){
     if(v === null || typeof v !== 'object') return JSON.stringify(v);
@@ -1925,12 +1927,20 @@ const itemsDocRef = doc(db, "tracker", "items");
   function syIsDirty(k){ try{ return !!localStorage.getItem(syDirtyKey(k)); }catch(e){ return false; } }
   function sySetDirty(k){ try{ localStorage.setItem(syDirtyKey(k), String(Date.now())); }catch(e){} }
   function syClearDirty(k){ try{ localStorage.removeItem(syDirtyKey(k)); }catch(e){} }
-  function syReadBase(lib){ try{ return JSON.parse(localStorage.getItem(`${STORAGE_KEY}-base-${lib}`)); }catch(e){ return null; } }
-  function syWriteBase(lib, data){ try{ localStorage.setItem(`${STORAGE_KEY}-base-${lib}`, JSON.stringify(data)); }catch(e){} }
+  // The base is also kept in memory, and that copy is used only when none is stored on this device (storage blocked,
+  // or too full to store it): without any base a sync can't tell which side changed a title, and takes the cloud's.
+  const syMemBase = {};
+  function syReadBase(lib){
+    try{ const raw = localStorage.getItem(`${STORAGE_KEY}-base-${lib}`); if(raw) return JSON.parse(raw); }catch(e){}
+    return syMemBase[lib] ? JSON.parse(syMemBase[lib]) : null;
+  }
+  const syBaseAt = {english: 0, arabic: 0};      // when this session last wrote each base
+  function syWriteBase(lib, data){ try{ localStorage.setItem(`${STORAGE_KEY}-base-${lib}`, JSON.stringify(data)); syBaseAt[lib] = Date.now(); return true; }catch(e){ syMemBase[lib] = JSON.stringify(data); syBaseAt[lib] = Date.now(); return false; } }
 
   // one cloud read shared by everything that needs it at startup
   function getCloudSnap(fresh){
     if(!syCloudP || fresh){
+      syCloudAskedAt = Date.now();
       syCloudP = syWithTimeout(getDoc(itemsDocRef), 12000).catch(e => { syCloudP = null; throw e; });
     }
     return syCloudP;
@@ -2057,6 +2067,117 @@ const itemsDocRef = doc(db, "tracker", "items");
     };
     return {items: extra.concat(ordered), categories: pick('categories'), filterOrder: pick('filterOrder')};
   }
+  // ---- uploads whose reply never came back (lost connection, timeout, app closed mid-upload) ----
+  // Every upload carries a random mark, and the cloud keeps the last SY_MARKS marks of each library (syncMarks).
+  // Just before sending, this device notes what it sends. At the next read of the cloud, a note whose mark is
+  // there DID land, so exactly what it sent becomes the base (the last agreed state): a change made here after it
+  // (re-ticking an episode you had unticked) is then seen as a change made here and is kept. Notes of uploads that
+  // did not land are dropped; only those of uploads that may still be on their way are kept.
+  const SY_MARKS = 50;
+  // The data format this version of the app writes. A newer version that changes the format raises this number;
+  // an older copy of the app (still cached on some device) then refuses to upload over it until it is updated.
+  const SY_FORMAT = 1;
+  const syNewerApp = () => Object.assign(new Error('the cloud was saved by a newer version of the app'), {code: 'newer-app'});
+  const syOpen = new Set();                     // marks of this session's uploads still on their way
+  function syFp(str){ let h = 2166136261; for(let i = 0; i < str.length; i++){ h ^= str.charCodeAt(i); h = Math.imul(h, 16777619); } return (h >>> 0).toString(36) + '.' + str.length; }
+  function syBaseRaw(lib){ try{ return localStorage.getItem(`${STORAGE_KEY}-base-${lib}`) || ''; }catch(e){ return ''; } }
+  function syNotesKey(lib){ return `${STORAGE_KEY}-sent-${lib}`; }
+  // a note is stored as its difference from the base, so it stays small
+  function syDiff(base, data){
+    const bm = new Map(((base && base.items) || []).map(i => [i.id, syStable(i)]));
+    const changed = {};
+    data.items.forEach(i => { if(bm.get(i.id) !== syStable(i)) changed[i.id] = i; });
+    const d = {ids: data.items.map(i => i.id), changed};
+    if(!base || syStable(data.categories) !== syStable(base.categories)) d.categories = data.categories;
+    if(!base || syStable(data.filterOrder) !== syStable(base.filterOrder)) d.filterOrder = data.filterOrder;
+    return d;
+  }
+  function syUndiff(base, d){
+    const bm = new Map(((base && base.items) || []).map(i => [i.id, i]));
+    return {items: d.ids.map(id => d.changed[id] || bm.get(id)).filter(Boolean),
+      categories: 'categories' in d ? d.categories : (base ? base.categories : null),
+      filterOrder: 'filterOrder' in d ? d.filterOrder : (base ? base.filterOrder : null)};
+  }
+  // the notes, in full: [{mark, t, sent}]; none if they were written against another base (then they can't be read back)
+  function syReadNotes(lib){
+    try{
+      const raw = localStorage.getItem(syNotesKey(lib));
+      if(!raw) return [];
+      const n = JSON.parse(raw), braw = syBaseRaw(lib);
+      if(n.base !== syFp(braw)) return [];
+      const base = braw ? JSON.parse(braw) : null;
+      return n.list.map(x => ({mark: x.mark, t: x.t, p: x.p, sent: syUndiff(base, x.d)}));
+    }catch(e){ return []; }
+  }
+  function syWriteNotes(lib, notes){
+    try{
+      if(!notes.length){ localStorage.removeItem(syNotesKey(lib)); return true; }
+      const braw = syBaseRaw(lib), base = braw ? JSON.parse(braw) : null;
+      localStorage.setItem(syNotesKey(lib), JSON.stringify({base: syFp(braw), list: notes.map(x => ({mark: x.mark, t: x.t, p: x.p, d: syDiff(base, x.sent)}))}));
+      return true;
+    }catch(e){ return false; }
+  }
+  // Write a new base, but never let it get ahead of what is saved on this device: the library as it is now (which
+  // holds everything the new base has) is saved first, and the base is written only if that worked.
+  // notes: the notes to keep (default: all), re-written against the new base.
+  function syCommitBase(lib, data, notes){
+    const st = libraries[lib] || (lib === activeLibrary ? state : null);
+    if(!st) return false;
+    const keep = notes || syReadNotes(lib);
+    try{ localStorage.setItem(`${STORAGE_KEY}-${lib}`, JSON.stringify({items: st.items, categories: st.categories, filterOrder: st.filterOrder})); }
+    catch(e){ syMemBase[lib] = JSON.stringify(data); syBaseAt[lib] = Date.now(); return false; }   // in memory only: gone at restart
+    if(!syWriteBase(lib, data)) return false;
+    syWriteNotes(lib, keep);
+    return true;
+  }
+  // What two copies agree on, erring on the side of ticks: the titles both have, with only the episodes ticked in
+  // both (the rest of each title as in the first copy). Used as the base when an upload may or may not have landed:
+  // an episode ticked on either side then counts as ticked there, never as unticked on the other.
+  function syMeet(a, b){
+    if(!a || !b) return null;
+    const bm = new Map((b.items || []).map(i => [i.id, i]));
+    const items = [];
+    (a.items || []).forEach(i => {
+      const j = bm.get(i.id);
+      if(!j) return;
+      if(!i.epw){ items.push(i); return; }
+      const epw = {};
+      Object.keys(i.epw).forEach(s => {
+        const y = epParse((j.epw || {})[s]);
+        const v = epSerialize(new Set([...epParse(i.epw[s])].filter(e => y.has(e))));
+        if(v) epw[s] = v;
+      });
+      items.push(Object.assign({}, i, {epw}));
+    });
+    return {items, categories: a.categories, filterOrder: a.filterOrder};
+  }
+  // a copy of the cloud (asked for at readAt) has been read: settle the notes against its marks
+  function syResolve(lib, data, readAt){
+    const notes = syReadNotes(lib);
+    if(!notes.length) return;
+    const list = (data && data.syncMarks && data.syncMarks[lib]) || [], marks = new Set(list);
+    // Did the upload land? Its mark is in the cloud: yes. The cloud's marks are always the latest uploads in order,
+    // so if the mark that was last when it was sent (p) is still there and its own is not: no. Otherwise (p pushed
+    // out by later uploads, or there was none): can't tell.
+    const landedOf = n => marks.has(n.mark) ? 'yes' : (n.p && marks.has(n.p)) ? 'no' : 'unsure';
+    const st = notes.map(landedOf);
+    let landed = -1;
+    st.forEach((x, i) => { if(x === 'yes') landed = i; });
+    // still possible: not in the cloud yet, sent after the last one that landed, and either still on its way in this
+    // session or sent after this copy of the cloud was asked for
+    const open = (n, i) => i > landed && st[i] !== 'yes' && (syOpen.has(n.mark) || n.t >= readAt);
+    const keep = notes.filter(open);
+    const unsure = notes.filter((n, i) => i > landed && !open(n, i) && st[i] === 'unsure');
+    let base = landed >= 0 ? notes[landed].sent : null;
+    if(unsure.length){
+      // landed or not: the base becomes what both possibilities agree on, so nothing in either is lost
+      base = base || syReadBase(lib);
+      unsure.forEach(n => { base = syMeet(base, n.sent); });
+    }
+    if(base) syCommitBase(lib, base, keep);
+    else if(keep.length !== notes.length) syWriteNotes(lib, keep);
+  }
+
   // update the live objects in place (an open title page may be holding them)
   function syApply(st, merged){
     const byId = new Map(st.items.map(i => [i.id, i]));
@@ -2083,11 +2204,13 @@ const itemsDocRef = doc(db, "tracker", "items");
     if(!syNoteShown){
       syNoteShown = true;
       const code = err && err.code, msg = String((err && err.message) || '');
-      if(code === 'permission-denied') showToast('Cloud refused the save (permission denied) — saved on this device only');
+      if(code === 'newer-app') showToast('The app was updated on another device \u2014 close and reopen it to get the update. Your changes are kept on this device.');
+      else if(code === 'permission-denied') showToast('Cloud refused the save (permission denied) — saved on this device only');
       else if(code === 'invalid-argument' || /exceeds|too large|size/i.test(msg)) showToast('Library too big for the cloud save — saved on this device only');
       else showToast('Weak connection — your changes are saved on this device and will sync automatically');
     }
     clearTimeout(syTimers[library]);
+    if(err && err.code === 'newer-app') return;     // retrying can't help until the app is reopened
     syTimers[library] = setTimeout(() => syReconcile(library, true), 20000);
   }
   function syBackOnline(){
@@ -2102,19 +2225,25 @@ const itemsDocRef = doc(db, "tracker", "items");
     if(!st) return;
     syBusy[library] = true;
     const seq = dirtySeq[library];
-    let saved = null, pulled = false;
+    let saved = null, pulled = false, cloudSeen = null, cloudSeenAt = 0;
+    const marks = [];
     try{
       // read -> merge -> write as ONE atomic step: anything another device uploaded since we last looked is merged in
       // first, so this upload can never overwrite it. The merge is applied to the live data synchronously (no waiting
       // in between), and the upload is a frozen private copy, so ticks made while it is in flight are never recorded
       // as "already in the cloud".
-      await syWithTimeout(runTransaction(db, async tx => {
+      const txP = runTransaction(db, async tx => {
+        const readAt = Date.now();
         const snap = await tx.get(itemsDocRef);
         const data = snap.exists() ? snap.data() : null;
+        if(data && data.dataFormat > SY_FORMAT) throw syNewerApp();
+        syResolve(library, data, readAt);
         const cloudLib = data ? storedLibrary(data, library) : null;
         if(cloudLib && Array.isArray(cloudLib.items)){
           const local = {items: st.items, categories: st.categories, filterOrder: st.filterOrder};
-          const merged = syMerge(syReadBase(library), local, syCloudShape(cloudLib));
+          const cloudShaped = syCloudShape(cloudLib);
+          cloudSeen = JSON.stringify(cloudShaped); cloudSeenAt = readAt;   // the cloud copy this device merges in now
+          const merged = syMerge(syReadBase(library), local, cloudShaped);
           if(syStable(merged) !== syStable(local)){
             bkMaybe(library, 'before a sync', 20 * 60 * 1000);      // copies the data immediately, before it changes
             syApply(st, merged);
@@ -2123,14 +2252,36 @@ const itemsDocRef = doc(db, "tracker", "items");
           }
         }
         saved = JSON.parse(JSON.stringify({items: st.items, categories: st.categories, filterOrder: st.filterOrder}));
-        tx.set(itemsDocRef, library === 'arabic' ? {arabicArchive: saved} : saved, {merge: true});
-      }), 20000);
+        // note what is sent, with its mark, in case it lands but the reply never comes back
+        const mark = Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+        marks.push(mark); syOpen.add(mark);
+        // ...but only if it is saved on this device as well: a note that landed becomes the base, even after a restart,
+        // and the base must never hold anything this device has not saved (it would look like an untick made here)
+        let onDevice = true;
+        try{ localStorage.setItem(`${STORAGE_KEY}-${library}`, JSON.stringify(saved)); }catch(e2){ onDevice = false; }
+        if(onDevice){
+          const notes = syReadNotes(library);
+          const prev = (data && data.syncMarks && data.syncMarks[library]) || [];
+          notes.push({mark, t: Date.now(), p: prev.length ? prev[prev.length - 1] : null, sent: saved});
+          syWriteNotes(library, notes.slice(-20));
+        }
+        const out = library === 'arabic' ? {arabicArchive: saved} : Object.assign({}, saved);
+        out.dataFormat = SY_FORMAT;
+        out.syncMarks = {[library]: ((data && data.syncMarks && data.syncMarks[library]) || []).concat(mark).slice(-SY_MARKS)};
+        tx.set(itemsDocRef, out, {merge: true});
+      });
+      txP.then(() => {}, () => {}).then(() => marks.forEach(m => syOpen.delete(m)));
+      await syWithTimeout(txP, 20000);
       if(pulled) syAfterMerge(library);
-      syWriteBase(library, saved);
+      syCommitBase(library, saved, []);            // confirmed: no earlier upload can land after this one any more
       if(seq === dirtySeq[library]) syClearDirty(library);
       syBackOnline();
     }catch(e){
       if(pulled) syAfterMerge(library);
+      // not confirmed, but this device did merge in the cloud copy it read: that copy is the last agreed state now
+      // (unless a newer one was recorded meanwhile), so a change pulled from it is never later taken for a change
+      // made here. The note of the upload stays, in case it did land.
+      if(cloudSeen && syBaseAt[library] <= cloudSeenAt){ try{ syCommitBase(library, JSON.parse(cloudSeen)); }catch(e2){} }
       syProblem(library, e);
     }finally{
       syBusy[library] = false;
@@ -2147,15 +2298,18 @@ const itemsDocRef = doc(db, "tracker", "items");
   // compare this device with the cloud; merge; push whatever the cloud is missing
   async function syReconcile(library, fresh){
     let snap;
-    try{ snap = await getCloudSnap(fresh); }
+    const asked = getCloudSnap(fresh), askedAt = syCloudAskedAt;
+    try{ snap = await asked; }
     catch(e){ syProblem(library); return; }
     const data = snap.exists() ? snap.data() : null;
     try{ if(gateCloudResolve) gateCloudResolve(data); }catch(e){}
     syApplyCloudMeta(data);
+    if(data && data.dataFormat > SY_FORMAT){ syProblem(library, syNewerApp()); return; }   // nothing merged or uploaded
     const cloudLib = data ? storedLibrary(data, library) : null;
     let st = libraries[library];
     for(let i = 0; i < 40 && !st; i++){ await new Promise(r => setTimeout(r, 50)); st = libraries[library]; }
     if(!st) return;
+    if(syBaseAt[library] <= askedAt) syResolve(library, data, askedAt);    // (not with a copy older than the base)
     if(!cloudLib || !Array.isArray(cloudLib.items)){ if(syIsDirty(library)) sySync(library); return; }
     const cloud = syCloudShape(cloudLib);
     const snapLocal = () => ({items: st.items, categories: st.categories, filterOrder: st.filterOrder});
@@ -2175,8 +2329,13 @@ const itemsDocRef = doc(db, "tracker", "items");
       try{ localStorage.setItem(`${STORAGE_KEY}-${library}`, JSON.stringify({items: st.items, categories: st.categories, filterOrder: st.filterOrder})); }catch(e){}
       syAfterMerge(library);
     }
-    if(mergedSig !== syStable(cloud)){ sySetDirty(library); dirtySeq[library]++; sySync(library); }
-    else{ syClearDirty(library); syWriteBase(library, merged); syBackOnline(); }
+    if(mergedSig !== syStable(cloud)){
+      // this device has merged in the cloud copy, so it is the last agreed state now (unless a newer one was
+      // recorded while that copy was on its way), even if the upload that follows does not get through
+      if(syBaseAt[library] <= askedAt) syCommitBase(library, cloud);
+      sySetDirty(library); dirtySeq[library]++; sySync(library);
+    }
+    else{ syClearDirty(library); syCommitBase(library, merged); syBackOnline(); }
   }
 
   async function loadItems(library = activeLibrary){
@@ -2195,8 +2354,7 @@ const itemsDocRef = doc(db, "tracker", "items");
       const libraryData = data ? storedLibrary(data, library) : null;
       if(libraryData && Array.isArray(libraryData.items)){
         const shaped = syCloudShape(libraryData);
-        try{ localStorage.setItem(`${STORAGE_KEY}-${library}`, JSON.stringify(shaped)); }catch(e){}
-        syWriteBase(library, shaped);
+        try{ localStorage.setItem(`${STORAGE_KEY}-${library}`, JSON.stringify(shaped)); syWriteBase(library, shaped); }catch(e){ syMemBase[library] = JSON.stringify(shaped); }
         return shaped;
       }
       return local;
@@ -2384,15 +2542,17 @@ const itemsDocRef = doc(db, "tracker", "items");
     const imgWrap = card.querySelector('.img-wrap');
     if(!imgWrap) return;
     if(item.posterPath){
-      imgWrap.innerHTML = `<img src="${IMG_BASE}${item.posterPath}" alt="" loading="lazy">`;
+      imgWrap.innerHTML = `<img src="${IMG_BASE}${htmlSafe(item.posterPath)}" alt="" loading="lazy">`;
     }else{
       imgWrap.innerHTML = `<div class="fallback">${escapeHtml(item.title)}</div>`;
     }
   }
 
   function escapeHtml(s){
-    return s.replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+    return (s == null ? '' : String(s)).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
   }
+  // any value from the cloud, a backup file or TMDB, made safe to put into HTML (numbers and missing values too)
+  function htmlSafe(v){ return v == null ? '' : escapeHtml(String(v)); }
 
   // ---------- Rendering ----------
   // Effective pill order for a type — self-heals: keeps 'all' pinned somewhere
@@ -2423,7 +2583,7 @@ const itemsDocRef = doc(db, "tracker", "items");
       const btn = document.createElement('button');
       btn.className = 'filter-pill' + (state.activeFilter === c.key ? ' active' : '');
       btn.dataset.key = c.key;
-      btn.innerHTML = `${c.label} <span class="count">${count}</span>`;
+      btn.innerHTML = `${htmlSafe(c.label)} <span class="count">${count}</span>`;
       btn.addEventListener('click', () => {
         if(pillJustDragged){ pillJustDragged = false; return; }
         state.activeFilter = c.key;
@@ -2748,7 +2908,7 @@ const itemsDocRef = doc(db, "tracker", "items");
         <circle cx="24" cy="4" r="1.1" style="fill:var(--detail)"/>
         <circle cx="30" cy="7" r="1" style="fill:var(--detail)"/>
 
-        <text x="24" y="31" text-anchor="middle" font-family="'Bebas Neue', sans-serif" font-size="17" style="fill:var(--detail)">${rank}</text>
+        <text x="24" y="31" text-anchor="middle" font-family="'Bebas Neue', sans-serif" font-size="17" style="fill:var(--detail)">${htmlSafe(rank)}</text>
 
         <g style="fill:var(--detail)">
           <polygon points="19.0,39.4 20.1,40.5 19.0,41.6 17.9,40.5"/>
@@ -2794,7 +2954,7 @@ const itemsDocRef = doc(db, "tracker", "items");
     }else{
       ordered = orderedBucket(state.activeType, state.activeFilter);
     }
-    if(q) ordered = ordered.filter(i => i.title.toLowerCase().includes(q));
+    if(q) ordered = ordered.filter(i => String(i.title ?? '').toLowerCase().includes(q));
     return ordered;
   }
 
@@ -2820,11 +2980,18 @@ const itemsDocRef = doc(db, "tracker", "items");
   }
 
   // Call this BEFORE making any change you want to be undoable — it captures
-  // what things looked like right before that change.
-  function pushUndo(){
-    undoStack.push(snapshotState());
+  // what things looked like right before that change, and (once the change is done) right after it,
+  // so Undo can take back exactly that change and nothing else.
+  // manual: the action finishes later (bulk refresh) and sets entry.after itself.
+  function pushUndo(opts){
+    const top = undoStack[undoStack.length - 1];
+    if(top && !top.after && !top.manual) top.after = snapshotState();
+    const entry = {before: snapshotState(), after: null, manual: !!(opts && opts.manual)};
+    undoStack.push(entry);
     if(undoStack.length > 20) undoStack.shift();
+    if(!entry.manual) queueMicrotask(() => { if(!entry.after) entry.after = snapshotState(); });
     updateUndoBtn();
+    return entry;
   }
 
   function updateUndoBtn(){
@@ -2833,11 +3000,33 @@ const itemsDocRef = doc(db, "tracker", "items");
   }
 
   function performUndo(){
-    const snap = undoStack.pop();
-    if(!snap){ updateUndoBtn(); return; }
-    state.items = snap.items;
-    state.categories = snap.categories;
-    state.filterOrder = snap.filterOrder;
+    const entry = undoStack[undoStack.length - 1];
+    if(!entry){ updateUndoBtn(); return; }
+    if(!entry.after){ showToast('Still refreshing titles — Undo will work once that has finished'); return; }
+    undoStack.pop();
+    // Take back only what that action changed. Everything that happened after it — an episode you ticked,
+    // a change that arrived from another device — is kept (the same three-way merge the sync uses).
+    const merged = syMerge(entry.after, {items: state.items, categories: state.categories, filterOrder: state.filterOrder}, entry.before);
+    const beforeIds = new Set(entry.before.items.map(i => i.id));
+    const afterById = new Map(entry.after.items.map(i => [i.id, i]));
+    const catNow = new Map(state.items.map(i => [i.id, i.category]));
+    merged.items = merged.items.filter(i => {
+      const a = afterById.get(i.id);
+      if(beforeIds.has(i.id) || !a) return true;
+      // a title the action added: take it away again, unless you have ticked episodes on it since
+      return !i.epAuto && syStable(i.epw || {}) !== syStable(a.epw || {});
+    });
+    merged.items.forEach(i => {
+      // a show moved back out of Finished / Favourites / Up to date: the ticks the app added for that move go too,
+      // exactly as when you move it back by hand (ticks you made yourself are never automatic)
+      if(i.type === 'tv' && i.epAuto && i.category !== catNow.get(i.id) && !EP_WATCHED_CATS.includes(i.category)){
+        const specials = i.epw && i.epw['0'];
+        i.epw = {};
+        if(specials) i.epw['0'] = specials;
+        delete i.epAuto;
+      }
+    });
+    syApply(state, merged);
     persist();
     renderFilters();
     renderGrid();
@@ -2959,14 +3148,14 @@ const itemsDocRef = doc(db, "tracker", "items");
     if(item.posterPath === undefined){
       imgInner = `<div class="skeleton"></div>`;
     }else if(item.posterPath){
-      imgInner = `<img src="${IMG_BASE}${item.posterPath}" alt="" loading="lazy" draggable="false">`;
+      imgInner = `<img src="${IMG_BASE}${htmlSafe(item.posterPath)}" alt="" loading="lazy" draggable="false">`;
     }else{
       imgInner = `<div class="fallback">${escapeHtml(item.title)}</div>`;
     }
 
     const itemCats = item.type === 'movie' ? state.categories.movie : state.categories.tv;
     const catOptions = itemCats.map(c =>
-      `<option value="${c.key}" ${item.category === c.key ? 'selected' : ''}>${c.label}</option>`
+      `<option value="${htmlSafe(c.key)}" ${item.category === c.key ? 'selected' : ''}>${htmlSafe(c.label)}</option>`
     ).join('');
 
     const eligible = rankEligible(item);
@@ -2976,7 +3165,7 @@ const itemsDocRef = doc(db, "tracker", "items");
     // has a rank medal — the two are independent marks now.
     const heartMark = item.category === 'favourite' ? '<div class="fav-mark">&#9829;</div>' : '';
     const medalMark = rank
-      ? `<div class="rank-medal-wrap rank-medal-${tierForRank(rank)}" title="#${rank} favourite TV show">${buildMedalSVG(rank, tierForRank(rank))}</div>`
+      ? `<div class="rank-medal-wrap rank-medal-${tierForRank(rank)}" title="#${htmlSafe(rank)} favourite TV show">${buildMedalSVG(rank, tierForRank(rank))}</div>`
       : '';
 
     let rankSelectHtml = '';
@@ -2993,7 +3182,7 @@ const itemsDocRef = doc(db, "tracker", "items");
         <div class="img-wrap">${imgInner}</div>
         <div class="poster-caption">
           <div class="t">${escapeHtml(item.title)}</div>
-          <div class="y">${item.year}</div>
+          <div class="y">${htmlSafe(item.year)}</div>
           <select class="cat-select" title="Move to…" aria-label="Move ${escapeHtml(item.title)} to another category">${catOptions}</select>
           ${rankSelectHtml}
         </div>
@@ -3038,7 +3227,7 @@ const itemsDocRef = doc(db, "tracker", "items");
   function itemsForCategory(type, category){
     const q = state.archiveQuery.trim().toLowerCase();
     let list = orderedBucket(type, category);
-    if(q) list = list.filter(i => i.title.toLowerCase().includes(q));
+    if(q) list = list.filter(i => String(i.title ?? '').toLowerCase().includes(q));
     return list;
   }
 
@@ -3276,7 +3465,13 @@ const itemsDocRef = doc(db, "tracker", "items");
       function endDrag(){
         stopAutoScroll();
         const children = Array.from(ctx.container.children);
-        const finalIndex = children.indexOf(ctx.placeholder);
+        let finalIndex = children.indexOf(ctx.placeholder);
+        // the drop spot counts only the posters shown (with "Find a title" text some are hidden), so put it next to
+        // the same neighbour among all the titles of its category
+        const same = state.items.filter(i => i.type === item.type && i.category === item.category && i.id !== item.id).map(i => i.id);
+        const next = children[finalIndex + 1], prev = children[finalIndex - 1];
+        if(next && same.includes(next.dataset.id)) finalIndex = same.indexOf(next.dataset.id);
+        else if(prev && same.includes(prev.dataset.id)) finalIndex = same.indexOf(prev.dataset.id) + 1;
         ctx.container.insertBefore(card, ctx.placeholder);
         ctx.placeholder.remove();
         card.classList.remove('dragging');
@@ -3367,7 +3562,7 @@ const itemsDocRef = doc(db, "tracker", "items");
   function addItem({title, year, type, tmdbId, posterPath, category}){
     const exists = state.items.find(i =>
       i.type === type &&
-      i.title.toLowerCase() === title.toLowerCase() &&
+      String(i.title ?? '').toLowerCase() === String(title ?? '').toLowerCase() &&
       i.year === year
     );
     if(exists){
@@ -3396,7 +3591,7 @@ const itemsDocRef = doc(db, "tracker", "items");
   }
 
   // ---------- Search UI ----------
-  let searchDebounce = null;
+  let searchDebounce = null, searchSeq = 0;
   let searchKbdIndex = -1;
   let currentResults = [];
 
@@ -3409,7 +3604,9 @@ const itemsDocRef = doc(db, "tracker", "items");
       return;
     }
     searchDebounce = setTimeout(async () => {
+      const mine = ++searchSeq;
       const results = await tmdbSearchMulti(q);
+      if(mine !== searchSeq || searchInput.value.trim() !== q) return;   // a newer search was started meanwhile
       currentResults = results;
       searchKbdIndex = -1;
       renderSearchResults(results);
@@ -3455,10 +3652,10 @@ const itemsDocRef = doc(db, "tracker", "items");
       const row = document.createElement('div');
       row.className = 'search-row';
       row.innerHTML = `
-        ${r.poster_path ? `<img src="${IMG_BASE}${r.poster_path}" alt="">` : `<img src="" alt="" style="visibility:hidden;">`}
+        ${r.poster_path ? `<img src="${IMG_BASE}${htmlSafe(r.poster_path)}" alt="">` : `<img src="" alt="" style="visibility:hidden;">`}
         <div class="meta">
           <div class="t">${escapeHtml(title)}</div>
-          <div class="y">${year} · ${r.media_type === 'movie' ? 'Movie' : 'TV'}</div>
+          <div class="y">${htmlSafe(year)} · ${r.media_type === 'movie' ? 'Movie' : 'TV'}</div>
         </div>
         ${srBoxHtml(!!srInArchive(r))}
       `;
@@ -3624,7 +3821,7 @@ const itemsDocRef = doc(db, "tracker", "items");
     }
     surpriseCurrent = item;
     if(item.posterPath){
-      surprisePoster.innerHTML = `<img src="${IMG_BASE}${item.posterPath}" alt="">`;
+      surprisePoster.innerHTML = `<img src="${IMG_BASE}${htmlSafe(item.posterPath)}" alt="">`;
     }else{
       surprisePoster.innerHTML = `<div class="fallback">${escapeHtml(item.title)}</div>`;
     }
@@ -3896,9 +4093,15 @@ const itemsDocRef = doc(db, "tracker", "items");
     const specials = item.epw && item.epw['0'];
     item.epw = {};
     if(specials) item.epw['0'] = specials;
+    // a season that hasn't started has no aired episodes: dated in the future, or only announced (no date yet, after
+    // the last season that has one)
+    const today = epToday();
+    const dated = d.seasons.filter(s => s.season_number > 0 && s.air_date).map(s => s.season_number);
+    const lastDated = dated.length ? Math.max(...dated) : Infinity;
     d.seasons.forEach(s => {
       if(s.season_number > 0){
-        const n = epAired(s.season_number, s.episode_count || 0, lim);
+        const notYet = (s.air_date && s.air_date > today) || (!s.air_date && s.season_number > lastDated);
+        const n = notYet ? 0 : epAired(s.season_number, s.episode_count || 0, lim);
         if(n > 0) item.epw[s.season_number] = '1-' + n;
       }
     });
@@ -4104,15 +4307,15 @@ const itemsDocRef = doc(db, "tracker", "items");
     const banner = item.bannerPath || item.detailBackdrop;
     const logo = dtEffLogo(item);
     const headHtml = logo
-      ? `<img class="dt-logo" src="${DT_THUMB}${logo}" alt="${escapeHtml(item.title)}">`
-      : `<div class="dt-title">${escapeHtml(item.title)}${isTv && item.year ? ' <span>(' + item.year + ')</span>' : ''}</div>`;
+      ? `<img class="dt-logo" src="${DT_THUMB}${htmlSafe(logo)}" alt="${escapeHtml(item.title)}">`
+      : `<div class="dt-title">${escapeHtml(item.title)}${isTv && item.year ? ' <span>(' + htmlSafe(item.year) + ')</span>' : ''}</div>`;
     const st = isTv ? dtSeriesState(item) : {on: DT_WATCHED_CATS.includes(item.category), label: DT_WATCHED_CATS.includes(item.category) ? 'Watched' : 'Not watched'};
     const dateStr = dtFmtDate(item.detailDate) || String(item.year || '');
     const canArt = !!item.tmdbId;
     const tab2 = isTv ? 'episodes' : 'more';
     detailBody.innerHTML = `
       <div class="dt">
-        <div class="dt-banner" style="${banner ? 'background-image:url(' + DT_BACKDROP + banner + ')' : ''}">
+        <div class="dt-banner" style="${banner ? 'background-image:url(' + DT_BACKDROP + htmlSafe(banner) + ')' : ''}">
           <button type="button" class="dt-close" id="dtClose" aria-label="Close">${DT_ICON.down}</button>
           <button type="button" class="dt-more" id="dtMore" aria-label="More options">${DT_ICON.dots}</button>
           <div class="dt-menu" id="dtMenu">
@@ -4198,7 +4401,7 @@ const itemsDocRef = doc(db, "tracker", "items");
       const itemCats = state.categories.movie;
       pane.innerHTML = `
         <div class="dt-sec"><div class="dt-lbl">Your status</div>
-          <select id="detailCatSelect">${itemCats.map(c => `<option value="${c.key}" ${item.category === c.key ? 'selected' : ''}>${escapeHtml(c.label)}</option>`).join('')}</select></div>
+          <select id="detailCatSelect">${itemCats.map(c => `<option value="${htmlSafe(c.key)}" ${item.category === c.key ? 'selected' : ''}>${escapeHtml(c.label)}</option>`).join('')}</select></div>
         <div class="dt-sec"><div class="dt-lbl">Customize</div>
           <div class="dt-links">
             ${activeLibrary === 'english' && item.tmdbId ? '<button type="button" data-act="poster">Change poster</button>' : ''}
@@ -4213,16 +4416,16 @@ const itemsDocRef = doc(db, "tracker", "items");
     const isTv = item.type === 'tv';
     const cast = (item.detailCast && item.detailCast.length) ? `
       <div class="dt-sec"><div class="dt-lbl">Cast</div><div class="detail-cast-row">
-        ${item.detailCast.map(c => `<div class="detail-cast-item"><div class="detail-cast-photo">${c.profilePath ? `<img src="${IMG_BASE}${c.profilePath}" alt="">` : `<div class="initial">${escapeHtml((c.name || '?')[0])}</div>`}</div><div class="detail-cast-name">${escapeHtml(c.name || '')}</div><div class="detail-cast-char">${escapeHtml(c.character || '')}</div></div>`).join('')}
+        ${item.detailCast.map(c => `<div class="detail-cast-item"><div class="detail-cast-photo">${c.profilePath ? `<img src="${IMG_BASE}${htmlSafe(c.profilePath)}" alt="">` : `<div class="initial">${escapeHtml((c.name || '?')[0])}</div>`}</div><div class="detail-cast-name">${escapeHtml(c.name || '')}</div><div class="detail-cast-char">${escapeHtml(c.character || '')}</div></div>`).join('')}
       </div></div>` : '';
     const cats = state.categories[isTv ? 'tv' : 'movie'];
     pane.innerHTML = `
       <div class="dt-sec"><div class="dt-lbl">${isTv ? 'Show' : 'Movie'} info</div>
-        ${item.detailRating ? `<div class="dt-rating">&#9733; ${item.detailRating}/10 <span>TMDB</span></div>` : ''}
+        ${item.detailRating ? `<div class="dt-rating">&#9733; ${htmlSafe(item.detailRating)}/10 <span>TMDB</span></div>` : ''}
         <div class="dt-over">${escapeHtml(item.detailOverview || 'No summary available for this title.')}</div></div>
       <div id="dtTrailer"></div>
       ${cast}
-      ${isTv ? `<div class="dt-sec"><div class="dt-lbl">Your status</div><select id="detailCatSelect">${cats.map(c => `<option value="${c.key}" ${item.category === c.key ? 'selected' : ''}>${escapeHtml(c.label)}</option>`).join('')}</select></div>` : ''}`;
+      ${isTv ? `<div class="dt-sec"><div class="dt-lbl">Your status</div><select id="detailCatSelect">${cats.map(c => `<option value="${htmlSafe(c.key)}" ${item.category === c.key ? 'selected' : ''}>${escapeHtml(c.label)}</option>`).join('')}</select></div>` : ''}`;
     const sel = document.getElementById('detailCatSelect');
     if(sel) sel.addEventListener('change', e => { changeCategory(item.id, e.target.value); renderDetail(item); });
     dtLoadTrailer(item);
@@ -4237,8 +4440,8 @@ const itemsDocRef = doc(db, "tracker", "items");
     }
     const box = document.getElementById('dtTrailer');
     if(!box || dtItem !== item || !item.trailerKey) return;
-    box.innerHTML = `<a class="dt-trailer" href="https://www.youtube.com/watch?v=${item.trailerKey}" target="_blank" rel="noopener">
-      <span class="dt-tr-img" style="background-image:url(https://img.youtube.com/vi/${item.trailerKey}/mqdefault.jpg)"><span class="dt-play">${DT_ICON.play}</span></span>
+    box.innerHTML = `<a class="dt-trailer" href="https://www.youtube.com/watch?v=${htmlSafe(item.trailerKey)}" target="_blank" rel="noopener">
+      <span class="dt-tr-img" style="background-image:url(https://img.youtube.com/vi/${htmlSafe(item.trailerKey)}/mqdefault.jpg)"><span class="dt-play">${DT_ICON.play}</span></span>
       <span><b>Watch trailer</b><small>Opens YouTube</small></span></a>`;
   }
 
@@ -4254,7 +4457,7 @@ const itemsDocRef = doc(db, "tracker", "items");
       .map(s => ({n: s.season_number, name: s.season_number === 0 ? 'Specials' : (s.name || 'Season ' + s.season_number), count: s.episode_count || 0}))
       .sort((a, b) => (a.n === 0) - (b.n === 0) || a.n - b.n);
     if(!dtSeasons.length){ host.innerHTML = '<div class="ep-loading">No episode information found for this show on TMDB.</div>'; return; }
-    host.innerHTML = '<div id="epNext"></div><div class="ep-h">All episodes</div>' + dtSeasons.map(s => `<div class="ep-season" data-s="${s.n}"><div class="ep-s-head"></div><div class="ep-list"></div></div>`).join('');
+    host.innerHTML = '<div id="epNext"></div><div class="ep-h">All episodes</div>' + dtSeasons.map(s => `<div class="ep-season" data-s="${htmlSafe(s.n)}"><div class="ep-s-head"></div><div class="ep-list"></div></div>`).join('');
     dtSeasons.forEach(s => dtDrawSeasonHead(item, s));
     dtSeasons.forEach(s => { if(dtOpenSeasons.has(s.n)) dtOpenSeason(item, s.n, true); });
     dtRefreshNext(item);
@@ -4266,7 +4469,7 @@ const itemsDocRef = doc(db, "tracker", "items");
     const el = dtSeasonEl(s.n); if(!el) return;
     const st = dtSeasonStats(item, s.n, s.count);
     const cls = (st.aired > 0 && st.ticked >= st.aired) ? 'on' : (st.ticked > 0 ? 'part' : '');
-    el.querySelector('.ep-s-head').innerHTML = `<span class="ep-s-name">${escapeHtml(s.name)}</span><span class="ep-chev ${dtOpenSeasons.has(s.n) ? 'open' : ''}">${DT_ICON.down}</span><span class="ep-s-count">${st.ticked}/${s.count}</span><button type="button" class="ep-check ${cls}" data-sc="${s.n}" aria-label="Mark season as watched">${DT_ICON.check}</button>`;
+    el.querySelector('.ep-s-head').innerHTML = `<span class="ep-s-name">${escapeHtml(s.name)}</span><span class="ep-chev ${dtOpenSeasons.has(s.n) ? 'open' : ''}">${DT_ICON.down}</span><span class="ep-s-count">${htmlSafe(st.ticked)}/${htmlSafe(s.count)}</span><button type="button" class="ep-check ${cls}" data-sc="${htmlSafe(s.n)}" aria-label="Mark season as watched">${DT_ICON.check}</button>`;
   }
   async function dtOpenSeason(item, n, force){
     const el = dtSeasonEl(n); if(!el) return;
@@ -4287,10 +4490,10 @@ const itemsDocRef = doc(db, "tracker", "items");
   function dtEpRow(n, e, on){
     const code = (n === 0 ? 'SP' : 'S' + String(n).padStart(2, '0')) + ' | E' + String(e.n).padStart(2, '0');
     const sub = e.aired ? (e.runtime ? e.runtime + ' min' : dtFmtDate(e.date)) : (e.date ? 'Airs ' + dtFmtDate(e.date) : 'Not announced yet');
-    return `<div class="ep-row ${e.aired ? '' : 'unaired'}" data-e="${e.n}">
-      ${e.still ? `<img class="ep-still" src="${IMG_BASE}${e.still}" alt="" loading="lazy" decoding="async">` : '<div class="ep-still"></div>'}
-      <div class="ep-info"><div class="ep-code">${code}</div><div class="ep-title">${escapeHtml(e.name)}</div><div class="ep-date">${escapeHtml(sub)}</div></div>
-      ${e.aired ? `<button type="button" class="ep-check ${on ? 'on' : ''}" data-ep="${n}|${e.n}" aria-label="Mark episode as watched">${DT_ICON.check}</button>` : ''}
+    return `<div class="ep-row ${e.aired ? '' : 'unaired'}" data-e="${htmlSafe(e.n)}">
+      ${e.still ? `<img class="ep-still" src="${IMG_BASE}${htmlSafe(e.still)}" alt="" loading="lazy" decoding="async">` : '<div class="ep-still"></div>'}
+      <div class="ep-info"><div class="ep-code">${htmlSafe(code)}</div><div class="ep-title">${escapeHtml(e.name)}</div><div class="ep-date">${escapeHtml(sub)}</div></div>
+      ${e.aired ? `<button type="button" class="ep-check ${on ? 'on' : ''}" data-ep="${htmlSafe(n)}|${htmlSafe(e.n)}" aria-label="Mark episode as watched">${DT_ICON.check}</button>` : ''}
     </div>`;
   }
   function dtAfterChange(item){
@@ -4310,8 +4513,9 @@ const itemsDocRef = doc(db, "tracker", "items");
     const set = epGet(item, n);
     if(set.has(e)) set.delete(e); else set.add(e);
     epPut(item, n, set);
-    const row = document.querySelector(`#dtEpisodes .ep-row[data-e="${e}"] .ep-check`);
-    if(row && dtSeasonEl(n) && dtSeasonEl(n).contains(row)){ row.classList.toggle('on', set.has(e)); dtPop(row); }
+    const seasonEl = dtSeasonEl(n);           // look inside this season only: other open seasons have the same episode numbers
+    const row = seasonEl && seasonEl.querySelector(`.ep-row[data-e="${e}"] .ep-check`);
+    if(row){ row.classList.toggle('on', set.has(e)); dtPop(row); }
     dtAfterChange(item);
   }
   async function dtToggleSeason(item, n){
@@ -4368,14 +4572,14 @@ const itemsDocRef = doc(db, "tracker", "items");
       const nxt = eps.find(e => e.aired && !set.has(e.n));
       if(nxt){
         box.innerHTML = `<div class="ep-h">${any ? 'Up next' : 'Start tracking'}</div>
-          <div class="ep-row next">${nxt.still ? `<img class="ep-still" src="${IMG_BASE}${nxt.still}" alt="" decoding="async">` : '<div class="ep-still"></div>'}
-          <div class="ep-info"><div class="ep-code">S${String(s.n).padStart(2, '0')} | E${String(nxt.n).padStart(2, '0')}</div><div class="ep-title">${escapeHtml(nxt.name)}</div></div>
-          <button type="button" class="ep-check" data-ep="${s.n}|${nxt.n}" aria-label="Mark episode as watched">${DT_ICON.check}</button></div>`;
+          <div class="ep-row next">${nxt.still ? `<img class="ep-still" src="${IMG_BASE}${htmlSafe(nxt.still)}" alt="" decoding="async">` : '<div class="ep-still"></div>'}
+          <div class="ep-info"><div class="ep-code">S${htmlSafe(String(s.n).padStart(2, '0'))} | E${htmlSafe(String(nxt.n).padStart(2, '0'))}</div><div class="ep-title">${escapeHtml(nxt.name)}</div></div>
+          <button type="button" class="ep-check" data-ep="${htmlSafe(s.n)}|${htmlSafe(nxt.n)}" aria-label="Mark episode as watched">${DT_ICON.check}</button></div>`;
         return;
       }
     }
     const ne = item.nextEp;
-    box.innerHTML = `<div class="ep-caught"><b>You\u2019re all caught up</b>${ne ? '<span>Next: S' + String(ne.s).padStart(2, '0') + 'E' + String(ne.e).padStart(2, '0') + ' airs ' + escapeHtml(dtFmtDate(ne.date)) + '</span>' : ''}</div>`;
+    box.innerHTML = `<div class="ep-caught"><b>You\u2019re all caught up</b>${ne ? '<span>Next: S' + htmlSafe(String(ne.s).padStart(2, '0')) + 'E' + htmlSafe(String(ne.e).padStart(2, '0')) + ' airs ' + escapeHtml(dtFmtDate(ne.date)) + '</span>' : ''}</div>`;
   }
   detailBody.addEventListener('click', e => {
     const item = dtItem; if(!item) return;
@@ -4401,7 +4605,7 @@ const itemsDocRef = doc(db, "tracker", "items");
       ? `<div class="art-tile reset" data-path="__default"><span>Use default</span></div>`
       : `<div class="art-tile reset" data-path="__none"><span>No logo<br>(show title)</span></div><div class="art-tile reset" data-path="__default"><span>Use default</span></div>`;
     grid.innerHTML = headHtml + (list.length || kind === 'logo' ? `<div class="poster-picker-grid art ${kind}">${extra}${list.map(p => `
-      <div class="art-tile ${p.file_path === cur ? 'current' : ''}" data-path="${escapeHtml(p.file_path)}"><img src="${DT_THUMB}${p.file_path}" alt="" loading="lazy">${p.file_path === cur ? '<div class="current-tag">Current</div>' : ''}</div>`).join('')}</div>`
+      <div class="art-tile ${p.file_path === cur ? 'current' : ''}" data-path="${escapeHtml(p.file_path)}"><img src="${DT_THUMB}${htmlSafe(p.file_path)}" alt="" loading="lazy">${p.file_path === cur ? '<div class="current-tag">Current</div>' : ''}</div>`).join('')}</div>`
       : '<div class="poster-picker-empty">No alternate images found for this title on TMDB.</div>');
     document.getElementById('artCancel').addEventListener('click', () => renderDetail(item, true));
     dtStaggerTiles(grid);
@@ -4454,7 +4658,7 @@ const itemsDocRef = doc(db, "tracker", "items");
       <div class="poster-picker-grid">
         ${posters.map(p => `
           <div class="poster-picker-item ${p.file_path === item.posterPath ? 'current' : ''}" data-path="${escapeHtml(p.file_path)}">
-            <img src="${IMG_BASE}${p.file_path}" alt="" loading="lazy">
+            <img src="${IMG_BASE}${htmlSafe(p.file_path)}" alt="" loading="lazy">
             ${p.file_path === item.posterPath ? '<div class="current-tag">Current</div>' : ''}
           </div>
         `).join('')}
@@ -4549,9 +4753,9 @@ const itemsDocRef = doc(db, "tracker", "items");
       <div class="season-manager-list">
         ${seasons.map(s => `
           <label class="season-row">
-            <input type="checkbox" data-season="${s.season_number}" ${excluded.has(s.season_number) ? '' : 'checked'}>
+            <input type="checkbox" data-season="${htmlSafe(s.season_number)}" ${excluded.has(s.season_number) ? '' : 'checked'}>
             <span class="season-name">${escapeHtml(s.name || `Season ${s.season_number}`)}</span>
-            <span class="season-eps">${s.episode_count} ep${s.episode_count === 1 ? '' : 's'}</span>
+            <span class="season-eps">${htmlSafe(s.episode_count)} ep${s.episode_count === 1 ? '' : 's'}</span>
           </label>
         `).join('')}
       </div>
@@ -4674,14 +4878,14 @@ const itemsDocRef = doc(db, "tracker", "items");
         const catObj = isAll ? null : state.categories[type].find(x => x.key === c.key);
         const isCore = isAll || (catObj && catObj.core);
         return `
-          <div class="cat-row" data-type="${type}" data-key="${c.key}">
+          <div class="cat-row" data-type="${type}" data-key="${htmlSafe(c.key)}">
             ${isAll
               ? `<span class="cat-all-label">All</span>`
               : `<input type="text" class="cat-label-input" value="${escapeHtml(c.label)}">`
             }
             ${isCore
               ? `<span class="cat-core-tag">${isAll ? 'always shown' : 'built-in'}</span>`
-              : `<button type="button" class="cat-delete-btn" data-type="${type}" data-key="${c.key}" aria-label="Delete">&#128465;</button>`
+              : `<button type="button" class="cat-delete-btn" data-type="${type}" data-key="${htmlSafe(c.key)}" aria-label="Delete">&#128465;</button>`
             }
           </div>
         `;
@@ -4826,23 +5030,31 @@ const itemsDocRef = doc(db, "tracker", "items");
     renderStats();
   }
 
+  let switchingLibrary = null;
   async function switchLibrary(library){
-    if(library === activeLibrary) return;
-    activeLibrary = library;
+    if(library === activeLibrary || switchingLibrary) return;
     let freshlyLoaded = false;
     let needsUpgradeSave = false;
     if(!libraries[library]){
-      const loaded = await loadItems(library);
-      const fresh = newLibraryState(library);
-      if(loaded?.items?.length){
-        fresh.items = loaded.items;
-        if(loaded.categories) fresh.categories = ensureCoreCategories(loaded.categories);
-        if(loaded.filterOrder) fresh.filterOrder = loaded.filterOrder;
-        freshlyLoaded = true;
-        if(!loaded.categories || !loaded.filterOrder) needsUpgradeSave = true;
+      // Keep the library that is open now fully in charge until the new one has loaded: anything saved in the
+      // meantime (a tick, an episode list arriving) must still go to the library it belongs to.
+      switchingLibrary = library;
+      try{
+        const loaded = await loadItems(library);
+        const fresh = newLibraryState(library);
+        if(loaded?.items?.length){
+          fresh.items = loaded.items;
+          if(loaded.categories) fresh.categories = ensureCoreCategories(loaded.categories);
+          if(loaded.filterOrder) fresh.filterOrder = loaded.filterOrder;
+          freshlyLoaded = true;
+          if(!loaded.categories || !loaded.filterOrder) needsUpgradeSave = true;
+        }
+        libraries[library] = fresh;
+      }finally{
+        switchingLibrary = null;
       }
-      libraries[library] = fresh;
     }
+    activeLibrary = library;
     state = libraries[library];
     if(freshlyLoaded){
       const migrated = migrateFinishedFavouriteOrder();
@@ -5518,10 +5730,10 @@ const itemsDocRef = doc(db, "tracker", "items");
     ['tv', 'movie'].forEach(t => (state.categories[t] || []).forEach(c => { if(c.pinned) pinned.push({t, c}); }));
     pinned.sort((a, b) => a.c.pinned - b.c.pinned);
     const labelCount = {};
-    ['tv', 'movie'].forEach(t => (state.categories[t] || []).forEach(c => { const k = c.label.toLowerCase(); labelCount[k] = (labelCount[k] || 0) + 1; }));
+    ['tv', 'movie'].forEach(t => (state.categories[t] || []).forEach(c => { const k = String(c.label ?? '').toLowerCase(); labelCount[k] = (labelCount[k] || 0) + 1; }));
     const rowDefs = {}, baseIds = [];
     pinned.forEach(({t, c}) => {
-      const dup = labelCount[c.label.toLowerCase()] > 1;
+      const dup = labelCount[String(c.label ?? '').toLowerCase()] > 1;
       const title = escapeHtml(c.label) + (dup ? ' <span class="p-count" style="margin-left:0">· ' + (t === 'tv' ? 'Shows' : 'Movies') + '</span>' : '');
       const id = 'cat:' + t + '|' + c.key;
       rowDefs[id] = () => shRow(title, all.filter(i => i.type === t && i.category === c.key), t === 'tv' ? 'shows' : 'movies', c.key, false, t + '|' + c.key, id);
@@ -5639,12 +5851,26 @@ const itemsDocRef = doc(db, "tracker", "items");
     let h = '<div class="sh-lbl">Cloud sync</div><div class="sh-meta">Last confirmed upload: <b>' + when + '</b><br>' +
       (pending.length ? '<b>Changes waiting to upload</b> (' + pending.join(', ') + ')' : 'Everything on this device is in the cloud');
     if(syLastErr) h += '<br>Last problem: ' + escapeHtml((syLastErr.code || 'error') + ' — ' + syLastErr.msg.slice(0, 140));
+    // warnings that stay on this screen for as long as the problem lasts (the pop-up message only shows once)
+    const warn = [];
     try{
       const bytes = new TextEncoder().encode(JSON.stringify(bkCollect().libraries)).length, kb = Math.round(bytes / 1024);
       h += '<br>Cloud document size (approx.): <b>' + kb.toLocaleString() + ' KB</b> of a 1,024 KB limit' + (kb > 800 ? ' — <b>getting close to the limit</b>' : '');
+      const sizeErr = syLastErr && (syLastErr.code === 'invalid-argument' || /exceeds|too large|size/i.test(syLastErr.msg));
+      if(sizeErr || kb >= 1024) warn.push('<b>Cloud sync has stopped: your library is too big for the cloud</b> (' + kb.toLocaleString() + ' KB of 1,024 KB). New changes stay on this device only and won\u2019t reach your other devices. Download a backup file now and keep it safe.');
+      else if(kb > 800) warn.push('<b>Your library is close to the cloud limit</b> (' + kb.toLocaleString() + ' KB of 1,024 KB). Once it reaches the limit, changes stop syncing. Download a backup file to be safe.');
+    }catch(e){}
+    try{
+      // the app's storage on this device: phones allow about 5 MB a site, counted as 2 bytes a character
+      let chars = 0;
+      for(let i = 0; i < localStorage.length; i++){ const k = localStorage.key(i); chars += k.length + (localStorage.getItem(k) || '').length; }
+      const mb = chars * 2 / 1048576;
+      h += '<br>Storage on this device (approx.): <b>' + mb.toFixed(1) + ' MB</b> of about 5 MB';
+      if(persist._warned) warn.push('<b>This device is out of storage space for the app.</b> Changes still reach the cloud while you\u2019re online, but this device can\u2019t keep its own copy of them. Download a backup file to be safe.');
+      else if(mb > 3.5) warn.push('<b>This device\u2019s storage for the app is getting full</b> (' + mb.toFixed(1) + ' MB of about 5 MB). Download a backup file to be safe.');
     }catch(e){}
     h += '</div><button type="button" class="yellow-btn sh-go" id="bkSync" style="margin-top:6px">Sync now</button>';
-    return h;
+    return warn.map(w => '<div class="sh-warn">' + w + '</div>').join('') + h;
   }
   function bkCollect(){
     const out = {app: 'the-archive', version: 1, exportedAt: Date.now(), libraries: {}};
@@ -5675,7 +5901,7 @@ const itemsDocRef = doc(db, "tracker", "items");
     const byId = new Map(cur.items.map(i => [i.id, i]));
     let added = 0, ticks = 0;
     data.items.forEach(src => {
-      if(!src || !src.id) return;
+      if(!src || typeof src !== 'object' || typeof src.id !== 'string' || !src.id) return;   // skip anything that isn't a title
       const hit = byId.get(src.id);
       if(!hit){ cur.items.push(src); byId.set(src.id, src); added++; return; }
       if(src.epw){
@@ -5691,7 +5917,7 @@ const itemsDocRef = doc(db, "tracker", "items");
       if(!cur.categories) cur.categories = data.categories;
       else ['movie', 'tv'].forEach(t => {
         const have = new Set((cur.categories[t] || []).map(c => c.key));
-        (data.categories[t] || []).forEach(c => { if(!have.has(c.key)){ (cur.categories[t] = cur.categories[t] || []).push(c); } });
+        (Array.isArray(data.categories[t]) ? data.categories[t] : []).forEach(c => { if(c && typeof c.key === 'string' && typeof c.label === 'string' && !have.has(c.key)){ (cur.categories[t] = cur.categories[t] || []).push(c); } });
       });
     }
     if(lib === activeLibrary) persist();
@@ -5851,7 +6077,7 @@ const itemsDocRef = doc(db, "tracker", "items");
   function exTitle(r){ return r.title || r.name || ''; }
   function exFindItem(r, type){
     const title = exTitle(r).toLowerCase(), year = exYear(r);
-    return state.items.find(i => i.type === type && ((i.tmdbId && i.tmdbId === r.id) || (i.title.toLowerCase() === title && i.year === year)));
+    return state.items.find(i => i.type === type && ((i.tmdbId && i.tmdbId === r.id) || (String(i.title ?? '').toLowerCase() === title && i.year === year)));
   }
   function exMarkInLibrary(){
     srRefreshRows();
