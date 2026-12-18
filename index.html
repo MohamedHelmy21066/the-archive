@@ -2406,11 +2406,30 @@ const itemsDocRef = doc(db, "tracker", "items");
   document.addEventListener('visibilitychange', () => {
     if(document.visibilityState === 'hidden'){
       ['english', 'arabic'].forEach(l => { if(syIsDirty(l) && (libraries[l] || l === activeLibrary)){ clearTimeout(saveTimers[l]); sySync(l); } });
-    }else if(Date.now() - syLastResume > 45000){
+    }else if(Date.now() - syLastResume > 5000){
       syLastResume = Date.now();
       if(libraries[activeLibrary] || true) syReconcile(activeLibrary, true);
     }
   });
+  // While the app is on screen, look for changes from your other devices once a minute. Each look downloads the
+  // whole library, so it is kept rare, and it only ever looks at the library you have open.
+  const SY_POLL_MS = 60000;
+  const syChecking = {english: 0, arabic: 0};      // cloud checks running now, per library
+  const syReconcileOnce = syReconcile;
+  syReconcile = async function(library, fresh){
+    syChecking[library]++;
+    try{ return await syReconcileOnce(library, fresh); }finally{ syChecking[library]--; }
+  };
+  // returns whether it looked: never while the app is in the background or offline, while you switch library, or while
+  // the library has a change waiting to upload, an upload or another cloud check running (those read the cloud anyway)
+  function syPoll(){
+    const lib = activeLibrary;
+    if(document.visibilityState !== 'visible' || !navigator.onLine || switchingLibrary) return false;
+    if(!libraries[lib] || syBusy[lib] || syChecking[lib] || syIsDirty(lib)) return false;
+    syReconcile(lib, true);
+    return true;
+  }
+  setInterval(syPoll, SY_POLL_MS);
 
 
   // ---------- TMDB ----------

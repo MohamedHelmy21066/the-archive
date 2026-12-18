@@ -1,5 +1,5 @@
 // The Archive — service worker. Bump CACHE_VERSION to force a fresh app shell.
-const CACHE_VERSION = 'archive-v23';
+const CACHE_VERSION = 'archive-v24';
 const SHELL = ['./', './index.html', './manifest.webmanifest', './icons/icon-192.png', './icons/icon-512.png', './icons/apple-touch-icon.png',
   // the app can't start without these two, so they are saved at install too (not only when first used)
   'https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js', 'https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js'];
@@ -8,8 +8,25 @@ const IMG_MAX = 2500;
 let imgPuts = 0;
 
 self.addEventListener('install', e => {
-  e.waitUntil(caches.open(CACHE_VERSION).then(c => Promise.all(SHELL.map(u => c.add(u).catch(() => caches.match(u).then(r => r && c.put(u, r)).catch(() => null))))).then(() => self.skipWaiting()));
+  e.waitUntil(caches.open(CACHE_VERSION).then(c => Promise.all(SHELL.map(u => c.add(u).catch(() => caches.match(u).then(r => r && c.put(u, r)).catch(() => null))))).then(keepNewestPage).then(() => self.skipWaiting()));
 });
+// the date GitHub stamps on the page when it is uploaded; 0 if it is missing or can't be read
+const pageDate = r => (r && Date.parse(r.headers.get('last-modified') || '')) || 0;
+// The app page fetched at install can be an older copy than the one this phone already has (right after an upload
+// GitHub's servers can still hand out the old one): keep the newer. Without dates on both, the fetched one is kept.
+async function keepNewestPage(){
+  const c = await caches.open(CACHE_VERSION);
+  for(const u of ['./', './index.html']){
+    const mine = await c.match(u);
+    let best = mine;
+    for(const k of await caches.keys()){
+      if(k === CACHE_VERSION || k === IMG_CACHE) continue;
+      const old = await (await caches.open(k)).match(u);
+      if(pageDate(old) && pageDate(best) && pageDate(old) > pageDate(best)) best = old;
+    }
+    if(best !== mine) await c.put(u, best.clone());
+  }
+}
 self.addEventListener('activate', e => {
   e.waitUntil(
     caches.keys().then(keys => Promise.all(keys.filter(k => k !== CACHE_VERSION && k !== IMG_CACHE).map(k => caches.delete(k))))
@@ -29,6 +46,10 @@ async function shellHandler(req, event){
   const refresh = fetch(req, {cache: 'no-cache'}).then(async res => {
     if(res && res.ok){
       const h = (r, n) => r.headers.get(n);
+      // Right after an upload GitHub's servers can hand out the old and the new page in turn for a few minutes: a copy
+      // older than the saved one is ignored, so the app never goes back to it and the message shows once. Without
+      // readable dates on both copies, this works as before.
+      if(cached && pageDate(res) && pageDate(cached) && pageDate(res) < pageDate(cached)) return res;
       const changed = cached && (h(res, 'etag') !== h(cached, 'etag') || h(res, 'last-modified') !== h(cached, 'last-modified') || h(res, 'content-length') !== h(cached, 'content-length'));
       await cache.put(key, res.clone());
       if(changed && (req.mode === 'navigate' || /index\.html$/.test(req.url))) notifyUpdate();
