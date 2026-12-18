@@ -1859,9 +1859,9 @@ const itemsDocRef = doc(db, "tracker", "items");
         }
         done++;
         updateProgress();
-        if(done % 20 === 0 && activeLibrary === library){
-          persist();
-          renderGrid();
+        if(done % 20 === 0){
+          persist(library);
+          if(activeLibrary === library) renderGrid();
         }
       }
     }
@@ -1873,6 +1873,7 @@ const itemsDocRef = doc(db, "tracker", "items");
     btn.disabled = false;
     btn.textContent = originalLabel;
     if(activeLibrary === library) undoEntry.after = snapshotState();
+    else persist(library);
     if(activeLibrary === library){
       persist();
       renderGrid();
@@ -1961,7 +1962,8 @@ const itemsDocRef = doc(db, "tracker", "items");
   }
   async function bkSave(library, reason){
     try{
-      const st = libraries[library] || (library === activeLibrary ? state : null);
+      // a library not opened yet this session is backed up from this device's saved copy
+      const st = libraries[library] || (library === activeLibrary ? state : null) || loadFromLocalCache(library);
       if(!st || !st.items || !st.items.length) return false;
       const data = {items: st.items, categories: st.categories, filterOrder: st.filterOrder};
       const ticks = st.items.reduce((n, i) => n + (i.type === 'tv' ? epTickedCount(i) : 0), 0);
@@ -2309,7 +2311,11 @@ const itemsDocRef = doc(db, "tracker", "items");
     let st = libraries[library];
     for(let i = 0; i < 40 && !st; i++){ await new Promise(r => setTimeout(r, 50)); st = libraries[library]; }
     if(!st) return;
-    if(syBaseAt[library] <= askedAt) syResolve(library, data, askedAt);    // (not with a copy older than the base)
+    // This device has agreed a newer state with the cloud since this copy was asked for (an upload went through, or
+    // was sent and its reply lost): the copy may be out of date, and merging it in could undo a change made since
+    // (a re-tick). Sync afresh instead: that reads the cloud, settles any lost upload and merges, in one step.
+    if(syBaseAt[library] > askedAt){ sySync(library); return; }
+    syResolve(library, data, askedAt);
     if(!cloudLib || !Array.isArray(cloudLib.items)){ if(syIsDirty(library)) sySync(library); return; }
     const cloud = syCloudShape(cloudLib);
     const snapLocal = () => ({items: st.items, categories: st.categories, filterOrder: st.filterOrder});
@@ -2319,6 +2325,7 @@ const itemsDocRef = doc(db, "tracker", "items");
     let mergedSig = syStable(merged);
     if(mergedSig !== before){
       await bkMaybe(library, 'before a sync', 20 * 60 * 1000);
+      if(syBaseAt[library] > askedAt){ sySync(library); return; }   // (the same, if that happened while the backup was made)
       // you may have ticked something while the backup was being made: merge again from the CURRENT state,
       // with no waiting between that merge and applying it, so a fresh tick can never be overwritten
       local = snapLocal(); before = syStable(local);
@@ -2378,10 +2385,13 @@ const itemsDocRef = doc(db, "tracker", "items");
   }
 
   const saveTimers = {english: null, arabic: null};
-  function persist(){
-    const library = activeLibrary;
+  // library: normally the open one; work that finishes in the background names the library it was started in,
+  // so it is saved there even if you have switched to the other library meanwhile
+  function persist(library = activeLibrary){
+    const st = library === activeLibrary ? state : libraries[library];
+    if(!st) return;
     // 1) on this device right now (survives closing the app a moment later)
-    try{ localStorage.setItem(`${STORAGE_KEY}-${library}`, JSON.stringify({items: state.items, categories: state.categories, filterOrder: state.filterOrder})); }
+    try{ localStorage.setItem(`${STORAGE_KEY}-${library}`, JSON.stringify({items: st.items, categories: st.categories, filterOrder: st.filterOrder})); }
     catch(e){ if(!persist._warned){ persist._warned = true; showToast('This device is out of storage space — changes may not be kept'); } }
     // 2) remember it still has to reach the cloud, then upload shortly after
     dirtySeq[library]++; sySetDirty(library);
@@ -2480,14 +2490,14 @@ const itemsDocRef = doc(db, "tracker", "items");
     }catch(e){ return null; }
   }
 
-  // Alternate poster art for the "change poster" picker — English archive
-  // only, so this pulls English-language posters plus textless/no-language
-  // art (the usual TV Time-style poster options), not the full every-locale
-  // dump TMDB has on file.
+  // Which languages of poster and logo art to ask TMDB for: English plus textless/no-language art (the usual
+  // TV Time-style options), and Arabic first in the Arabic library — not the full every-locale dump TMDB has on file.
+  const imageLangs = () => activeLibrary === 'arabic' ? 'ar,en,null' : 'en,null';
+  // Alternate poster art for the "change poster" picker.
   async function tmdbImages(id, type){
     const path = type === 'movie' ? 'movie' : 'tv';
     try{
-      const r = await fetch(`${TMDB_BASE}/${path}/${id}/images?api_key=${TMDB_KEY}&include_image_language=en,null`);
+      const r = await fetch(`${TMDB_BASE}/${path}/${id}/images?api_key=${TMDB_KEY}&include_image_language=${imageLangs()}`);
       if(!r.ok) return [];
       const data = await r.json();
       return (data.posters || []).slice(0, 24);
@@ -2502,13 +2512,10 @@ const itemsDocRef = doc(db, "tracker", "items");
     let sinceLastSave = 0;
     const CONC = 6;
 
-    // Guards every save this function makes — if the user switched to the other
-    // library while this was still running in the background, we skip saving
-    // here rather than writing the WRONG library's state. The fetched poster
-    // data stays correct in memory either way and saves next time something
-    // else changes in that library.
+    // Every save this function makes goes to the library it was started for, even
+    // if the user has switched to the other library while it was still running.
     function persistIfStillActive(){
-      if(activeLibrary === library) persist();
+      persist(library);
     }
 
     async function worker(){
@@ -2544,7 +2551,7 @@ const itemsDocRef = doc(db, "tracker", "items");
     if(item.posterPath){
       imgWrap.innerHTML = `<img src="${IMG_BASE}${htmlSafe(item.posterPath)}" alt="" loading="lazy">`;
     }else{
-      imgWrap.innerHTML = `<div class="fallback">${escapeHtml(item.title)}</div>`;
+      imgWrap.innerHTML = `<div class="fallback" dir="auto">${escapeHtml(item.title)}</div>`;
     }
   }
 
@@ -2787,9 +2794,9 @@ const itemsDocRef = doc(db, "tracker", "items");
   }
 
   // Whether this item is eligible for an explicit top-10 rank medal at all
-  // (English library, TV, Favourites only) — independent of drag order.
+  // (TV, Favourites only, in either library) — independent of drag order.
   function rankEligible(item){
-    return activeLibrary === 'english' && item.type === 'tv' && item.category === 'favourite';
+    return item.type === 'tv' && item.category === 'favourite';
   }
 
   function tierForRank(rank){
@@ -3088,7 +3095,7 @@ const itemsDocRef = doc(db, "tracker", "items");
     return true;
   }
   function statusBarColor(item){
-    if(activeLibrary !== 'english' || item.type !== 'tv') return null;
+    if(item.type !== 'tv') return null;
     if(item.category === 'stopped') return 'red';
     if(STATUS_BAR_CATS.includes(item.category)){
       if(item.showStatus === 'ended') return 'purple';
@@ -3136,7 +3143,7 @@ const itemsDocRef = doc(db, "tracker", "items");
     }
     await Promise.all(Array.from({length: 6}, worker));
     statusBackfillRunning = false;
-    if(changed && activeLibrary === lib){ persist(); if(document.body.dataset.screen === 'upcoming') renderUpcoming(); }
+    if(changed){ persist(lib); if(activeLibrary === lib && document.body.dataset.screen === 'upcoming') renderUpcoming(); }
   }
 
   function buildCard(item){
@@ -3150,7 +3157,7 @@ const itemsDocRef = doc(db, "tracker", "items");
     }else if(item.posterPath){
       imgInner = `<img src="${IMG_BASE}${htmlSafe(item.posterPath)}" alt="" loading="lazy" draggable="false">`;
     }else{
-      imgInner = `<div class="fallback">${escapeHtml(item.title)}</div>`;
+      imgInner = `<div class="fallback" dir="auto">${escapeHtml(item.title)}</div>`;
     }
 
     const itemCats = item.type === 'movie' ? state.categories.movie : state.categories.tv;
@@ -3181,7 +3188,7 @@ const itemsDocRef = doc(db, "tracker", "items");
       <div class="poster-art">
         <div class="img-wrap">${imgInner}</div>
         <div class="poster-caption">
-          <div class="t">${escapeHtml(item.title)}</div>
+          <div class="t" dir="auto">${escapeHtml(item.title)}</div>
           <div class="y">${htmlSafe(item.year)}</div>
           <select class="cat-select" title="Move to…" aria-label="Move ${escapeHtml(item.title)} to another category">${catOptions}</select>
           ${rankSelectHtml}
@@ -3654,7 +3661,7 @@ const itemsDocRef = doc(db, "tracker", "items");
       row.innerHTML = `
         ${r.poster_path ? `<img src="${IMG_BASE}${htmlSafe(r.poster_path)}" alt="">` : `<img src="" alt="" style="visibility:hidden;">`}
         <div class="meta">
-          <div class="t">${escapeHtml(title)}</div>
+          <div class="t" dir="auto">${escapeHtml(title)}</div>
           <div class="y">${htmlSafe(year)} · ${r.media_type === 'movie' ? 'Movie' : 'TV'}</div>
         </div>
         ${srBoxHtml(!!srInArchive(r))}
@@ -3768,7 +3775,7 @@ const itemsDocRef = doc(db, "tracker", "items");
     const workers = [];
     for(let i = 0; i < CONC; i++) workers.push(worker());
     await Promise.all(workers);
-    if(activeLibrary === fetchingFor) persist();
+    persist(fetchingFor);
   }
 
   function unwatchedMoviePool(){
@@ -3823,7 +3830,7 @@ const itemsDocRef = doc(db, "tracker", "items");
     if(item.posterPath){
       surprisePoster.innerHTML = `<img src="${IMG_BASE}${htmlSafe(item.posterPath)}" alt="">`;
     }else{
-      surprisePoster.innerHTML = `<div class="fallback">${escapeHtml(item.title)}</div>`;
+      surprisePoster.innerHTML = `<div class="fallback" dir="auto">${escapeHtml(item.title)}</div>`;
     }
     surpriseTitle.textContent = item.title;
     surpriseYear.textContent = item.year;
@@ -3906,11 +3913,8 @@ const itemsDocRef = doc(db, "tracker", "items");
         }
       })
     ]);
-    // Only persist if still on the same library this fetch was for — if the user
-    // switched libraries mid-fetch, persist() would otherwise save the WRONG
-    // library's state. The fetched data stays on the in-memory item objects
-    // either way, so it'll just get saved next time something else changes there.
-    if(activeLibrary === fetchingFor) persist();
+    // Saved to the library this fetch was for, even if the user switched libraries mid-fetch.
+    persist(fetchingFor);
   }
 
   function fmtHours(totalMinutes){
@@ -4085,6 +4089,7 @@ const itemsDocRef = doc(db, "tracker", "items");
   // you moved a show into Finished / Favourites / Up to date with nothing ticked: tick everything that has aired
   async function epMarkAllAired(item){
     if(!item.tmdbId) return;
+    const lib = activeLibrary;
     const d = await epLoadShow(item);
     if(!d || !d.seasons) return;
     // the show may have been moved away again, or ticked by hand, while its details were loading: then do nothing
@@ -4106,8 +4111,8 @@ const itemsDocRef = doc(db, "tracker", "items");
       }
     });
     item.epAuto = true;                       // remembered, so moving the show back can take these ticks back
-    persist();
-    renderStats();
+    persist(lib);
+    if(lib === activeLibrary) renderStats();
   }
 
   // ---- TMDB helpers for the title page ----
@@ -4130,10 +4135,11 @@ const itemsDocRef = doc(db, "tracker", "items");
     return eps;
   }
   async function epLoadShow(item){
-    const key = activeLibrary + '|' + item.tmdbId;
+    const lib = activeLibrary;
+    const key = lib + '|' + item.tmdbId;
     const hit = dtShowCache[key];
     if(hit && Date.now() - hit.t < 5 * 60 * 1000) return hit.d;
-    const d = await tmdbTvDetails(item.tmdbId, activeLibrary);
+    const d = await tmdbTvDetails(item.tmdbId, lib);
     if(d){
       if(Array.isArray(d.seasons)){
         item.seasonsData = d.seasons.filter(s => s.season_number > 0 && (s.episode_count || 0) > 0)
@@ -4141,15 +4147,15 @@ const itemsDocRef = doc(db, "tracker", "items");
       }
       setShowStatus(item, d);       // also refreshes the "next episode" and does the one-time carry-over
       dtShowCache[key] = {t: Date.now(), d};
-      persist();
+      persist(lib);
     }
     return d;
   }
   async function tmdbArt(id, type){
-    const key = type + '|' + id;
+    const key = imageLangs() + '|' + type + '|' + id;
     if(dtArtCache[key]) return dtArtCache[key];
     try{
-      const r = await fetch(`${TMDB_BASE}/${type === 'movie' ? 'movie' : 'tv'}/${id}/images?api_key=${TMDB_KEY}&include_image_language=en,null`);
+      const r = await fetch(`${TMDB_BASE}/${type === 'movie' ? 'movie' : 'tv'}/${id}/images?api_key=${TMDB_KEY}&include_image_language=${imageLangs()}`);
       if(!r.ok) return {backdrops: [], logos: []};
       const j = await r.json();
       return (dtArtCache[key] = {backdrops: (j.backdrops || []).slice(0, 36), logos: (j.logos || []).slice(0, 30)});
@@ -4284,7 +4290,7 @@ const itemsDocRef = doc(db, "tracker", "items");
           item.detailDate = details.release_date || details.first_air_date || '';
         }
         item.detailFetched = true;
-        if(activeLibrary === fetchingFor) persist();
+        persist(fetchingFor);
       }
     }
     if(dtItem === item) renderDetail(item, true);
@@ -4308,7 +4314,7 @@ const itemsDocRef = doc(db, "tracker", "items");
     const logo = dtEffLogo(item);
     const headHtml = logo
       ? `<img class="dt-logo" src="${DT_THUMB}${htmlSafe(logo)}" alt="${escapeHtml(item.title)}">`
-      : `<div class="dt-title">${escapeHtml(item.title)}${isTv && item.year ? ' <span>(' + htmlSafe(item.year) + ')</span>' : ''}</div>`;
+      : `<div class="dt-title" dir="auto">${escapeHtml(item.title)}${isTv && item.year ? ' <span>(' + htmlSafe(item.year) + ')</span>' : ''}</div>`;
     const st = isTv ? dtSeriesState(item) : {on: DT_WATCHED_CATS.includes(item.category), label: DT_WATCHED_CATS.includes(item.category) ? 'Watched' : 'Not watched'};
     const dateStr = dtFmtDate(item.detailDate) || String(item.year || '');
     const canArt = !!item.tmdbId;
@@ -4319,7 +4325,7 @@ const itemsDocRef = doc(db, "tracker", "items");
           <button type="button" class="dt-close" id="dtClose" aria-label="Close">${DT_ICON.down}</button>
           <button type="button" class="dt-more" id="dtMore" aria-label="More options">${DT_ICON.dots}</button>
           <div class="dt-menu" id="dtMenu">
-            ${activeLibrary === 'english' && canArt ? '<button type="button" data-act="poster">Change poster</button>' : ''}
+            ${canArt ? '<button type="button" data-act="poster">Change poster</button>' : ''}
             ${canArt ? '<button type="button" data-act="banner">Change banner</button><button type="button" data-act="logo">Change logo</button>' : ''}
             <button type="button" data-act="title">Edit title</button>
           </div>
@@ -4386,10 +4392,12 @@ const itemsDocRef = doc(db, "tracker", "items");
 
   async function dtEnsureLogo(item){
     if(item.logoPath !== undefined || item.logoDefault !== undefined || !item.tmdbId) return;
+    const lib = activeLibrary;
+    const prefer = activeLibrary === 'arabic' ? ['ar', 'en'] : ['en'];   // the library's language first
     const art = await tmdbArt(item.tmdbId, item.type);
-    const en = art.logos.filter(l => l.iso_639_1 === 'en').sort((a, b) => (b.vote_average || 0) - (a.vote_average || 0));
-    item.logoDefault = en.length ? en[0].file_path : '';
-    persist();
+    const best = prefer.map(lang => art.logos.filter(l => l.iso_639_1 === lang).sort((a, b) => (b.vote_average || 0) - (a.vote_average || 0))).find(l => l.length) || [];
+    item.logoDefault = best.length ? best[0].file_path : '';
+    persist(lib);
     if(item.logoDefault && dtItem === item && document.querySelector('.dt')) renderDetail(item);
   }
 
@@ -4404,7 +4412,7 @@ const itemsDocRef = doc(db, "tracker", "items");
           <select id="detailCatSelect">${itemCats.map(c => `<option value="${htmlSafe(c.key)}" ${item.category === c.key ? 'selected' : ''}>${escapeHtml(c.label)}</option>`).join('')}</select></div>
         <div class="dt-sec"><div class="dt-lbl">Customize</div>
           <div class="dt-links">
-            ${activeLibrary === 'english' && item.tmdbId ? '<button type="button" data-act="poster">Change poster</button>' : ''}
+            ${item.tmdbId ? '<button type="button" data-act="poster">Change poster</button>' : ''}
             ${item.tmdbId ? '<button type="button" data-act="banner">Change banner</button><button type="button" data-act="logo">Change logo</button>' : ''}
             <button type="button" data-act="title">Edit title</button>
           </div></div>`;
@@ -4422,7 +4430,7 @@ const itemsDocRef = doc(db, "tracker", "items");
     pane.innerHTML = `
       <div class="dt-sec"><div class="dt-lbl">${isTv ? 'Show' : 'Movie'} info</div>
         ${item.detailRating ? `<div class="dt-rating">&#9733; ${htmlSafe(item.detailRating)}/10 <span>TMDB</span></div>` : ''}
-        <div class="dt-over">${escapeHtml(item.detailOverview || 'No summary available for this title.')}</div></div>
+        <div class="dt-over" dir="auto">${escapeHtml(item.detailOverview || 'No summary available for this title.')}</div></div>
       <div id="dtTrailer"></div>
       ${cast}
       ${isTv ? `<div class="dt-sec"><div class="dt-lbl">Your status</div><select id="detailCatSelect">${cats.map(c => `<option value="${htmlSafe(c.key)}" ${item.category === c.key ? 'selected' : ''}>${escapeHtml(c.label)}</option>`).join('')}</select></div>` : ''}`;
@@ -4492,7 +4500,7 @@ const itemsDocRef = doc(db, "tracker", "items");
     const sub = e.aired ? (e.runtime ? e.runtime + ' min' : dtFmtDate(e.date)) : (e.date ? 'Airs ' + dtFmtDate(e.date) : 'Not announced yet');
     return `<div class="ep-row ${e.aired ? '' : 'unaired'}" data-e="${htmlSafe(e.n)}">
       ${e.still ? `<img class="ep-still" src="${IMG_BASE}${htmlSafe(e.still)}" alt="" loading="lazy" decoding="async">` : '<div class="ep-still"></div>'}
-      <div class="ep-info"><div class="ep-code">${htmlSafe(code)}</div><div class="ep-title">${escapeHtml(e.name)}</div><div class="ep-date">${escapeHtml(sub)}</div></div>
+      <div class="ep-info"><div class="ep-code">${htmlSafe(code)}</div><div class="ep-title" dir="auto">${escapeHtml(e.name)}</div><div class="ep-date">${escapeHtml(sub)}</div></div>
       ${e.aired ? `<button type="button" class="ep-check ${on ? 'on' : ''}" data-ep="${htmlSafe(n)}|${htmlSafe(e.n)}" aria-label="Mark episode as watched">${DT_ICON.check}</button>` : ''}
     </div>`;
   }
@@ -4573,7 +4581,7 @@ const itemsDocRef = doc(db, "tracker", "items");
       if(nxt){
         box.innerHTML = `<div class="ep-h">${any ? 'Up next' : 'Start tracking'}</div>
           <div class="ep-row next">${nxt.still ? `<img class="ep-still" src="${IMG_BASE}${htmlSafe(nxt.still)}" alt="" decoding="async">` : '<div class="ep-still"></div>'}
-          <div class="ep-info"><div class="ep-code">S${htmlSafe(String(s.n).padStart(2, '0'))} | E${htmlSafe(String(nxt.n).padStart(2, '0'))}</div><div class="ep-title">${escapeHtml(nxt.name)}</div></div>
+          <div class="ep-info"><div class="ep-code">S${htmlSafe(String(s.n).padStart(2, '0'))} | E${htmlSafe(String(nxt.n).padStart(2, '0'))}</div><div class="ep-title" dir="auto">${escapeHtml(nxt.name)}</div></div>
           <button type="button" class="ep-check" data-ep="${htmlSafe(s.n)}|${htmlSafe(nxt.n)}" aria-label="Mark episode as watched">${DT_ICON.check}</button></div>`;
         return;
       }
@@ -5015,6 +5023,8 @@ const itemsDocRef = doc(db, "tracker", "items");
     document.querySelectorAll('.library-tab').forEach(btn => {
       btn.classList.toggle('active', btn.dataset.library === activeLibrary);
     });
+    // each library remembers its own Shows/Movies choice: follow the screen you are on, so the list matches the bottom bar
+    if(shView === 'shows' || shView === 'movies'){ const t = shView === 'shows' ? 'tv' : 'movie'; if(state.activeType !== t){ state.activeType = t; state.activeFilter = 'all'; } }
     document.querySelectorAll('.type-tab').forEach(btn => {
       btn.classList.toggle('active', btn.dataset.type === state.activeType);
     });
@@ -5053,6 +5063,9 @@ const itemsDocRef = doc(db, "tracker", "items");
       }finally{
         switchingLibrary = null;
       }
+    }else if(libraries[library].bgLoaded){
+      freshlyLoaded = true; needsUpgradeSave = libraries[library].bgLoaded.upgrade;
+      delete libraries[library].bgLoaded;
     }
     activeLibrary = library;
     state = libraries[library];
@@ -5066,6 +5079,24 @@ const itemsDocRef = doc(db, "tracker", "items");
     refreshLibraryView();
     hydratePosters(state.items).then(() => {
       if(activeLibrary === library) renderStats();
+    });
+  }
+
+  // A library with changes that never reached the cloud (made offline, then the app was closed) is loaded in the
+  // background from this device's saved copy, as if you had opened it and gone back, so the usual sync uploads it.
+  // Returns the libraries it loaded.
+  function syLoadWaiting(){
+    return ['english', 'arabic'].filter(lib => {
+      if(libraries[lib] || lib === activeLibrary || switchingLibrary === lib || !syIsDirty(lib)) return false;
+      const local = loadFromLocalCache(lib);
+      if(!local || !local.items || !local.items.length) return false;
+      const st = newLibraryState(lib);
+      st.items = local.items;
+      if(local.categories) st.categories = ensureCoreCategories(local.categories);
+      if(local.filterOrder) st.filterOrder = local.filterOrder;
+      st.bgLoaded = {upgrade: !local.categories || !local.filterOrder};   // the one-time fixes run when you open it
+      libraries[lib] = st;
+      return true;
     });
   }
 
@@ -5446,6 +5477,7 @@ const itemsDocRef = doc(db, "tracker", "items");
       libraries.english = state;
       refreshLibraryView();
       setTimeout(() => syReconcile('english', true), 3000);
+      syLoadWaiting().forEach(l => syReconcile(l, true));
       return;
     }
     if(!loaded || !loaded.items || !loaded.items.length){
@@ -5472,6 +5504,7 @@ const itemsDocRef = doc(db, "tracker", "items");
 
     libraries.english = state;
     refreshLibraryView();
+    syLoadWaiting().forEach(l => syReconcile(l, true));
 
     hydratePosters(state.items).then(() => {
       if(activeLibrary === 'english') renderStats();
@@ -5683,7 +5716,7 @@ const itemsDocRef = doc(db, "tracker", "items");
 
   // ---------- Profile ----------
   function shMini(i){
-    const inner = i.posterPath ? '<img src="' + IMG_BASE + i.posterPath + '" alt="" loading="lazy" decoding="async" draggable="false">' : '<div class="fallback">' + escapeHtml(i.title) + '</div>';
+    const inner = i.posterPath ? '<img src="' + IMG_BASE + i.posterPath + '" alt="" loading="lazy" decoding="async" draggable="false">' : '<div class="fallback" dir="auto">' + escapeHtml(i.title) + '</div>';
     return '<div class="mini" data-id="' + i.id + '"><div class="poster-art">' + inner + '</div></div>';
   }
   function shRow(title, items, go, filter, heart, unpin, rowId){
@@ -5956,7 +5989,8 @@ const itemsDocRef = doc(db, "tracker", "items");
     renderFilters(); renderGrid(); renderStats();
     showToast('Backup restored');
   }
-  setTimeout(() => bkMaybe(activeLibrary, 'daily backup', 6 * 3600 * 1000), 8000);
+  // one library after the other: a backup is filed under the moment it was taken, so two at once would clash
+  setTimeout(async () => { for(const l of ['english', 'arabic']) await bkMaybe(l, 'daily backup', 6 * 3600 * 1000); }, 8000);
   try{ if(navigator.storage && navigator.storage.persist) navigator.storage.persist(); }catch(e){}
 
   // ---------- Upcoming episodes ----------
@@ -5981,9 +6015,9 @@ const itemsDocRef = doc(db, "tracker", "items");
       if(g !== last){ html += '<div class="up-group-h">' + g + '</div>'; last = g; }
       const d = new Date(i.nextEp.date + 'T00:00:00');
       const ds = d.toLocaleDateString(undefined, {weekday:'short', month:'short', day:'numeric'});
-      const ep = 'S' + String(i.nextEp.s).padStart(2,'0') + 'E' + String(i.nextEp.e).padStart(2,'0') + (i.nextEp.name ? ' · ' + escapeHtml(i.nextEp.name) : '');
+      const ep = 'S' + String(i.nextEp.s).padStart(2,'0') + 'E' + String(i.nextEp.e).padStart(2,'0') + (i.nextEp.name ? ' · <span dir="auto">' + escapeHtml(i.nextEp.name) + '</span>' : '');
       const img = i.posterPath ? '<img src="' + IMG_BASE + i.posterPath + '" alt="" loading="lazy">' : '<div class="nop"></div>';
-      html += '<div class="up-row" data-id="' + i.id + '">' + img + '<div class="up-meta"><div class="t">' + escapeHtml(i.title) + '</div><div class="e">' + ep + '</div></div><div class="up-date">' + ds + '<br><span class="chip">' + (n === 0 ? 'today' : n === 1 ? 'tomorrow' : 'in ' + n + ' days') + '</span></div></div>';
+      html += '<div class="up-row" data-id="' + i.id + '">' + img + '<div class="up-meta"><div class="t" dir="auto">' + escapeHtml(i.title) + '</div><div class="e">' + ep + '</div></div><div class="up-date">' + ds + '<br><span class="chip">' + (n === 0 ? 'today' : n === 1 ? 'tomorrow' : 'in ' + n + ' days') + '</span></div></div>';
     });
     host.innerHTML = html;
   }
@@ -6030,7 +6064,11 @@ const itemsDocRef = doc(db, "tracker", "items");
     if(e.target.closest('#pkDone')){ shCloseSheet(); return; }
     if(e.target.closest('#bkExport')){ bkExportFile(); return; }
     if(e.target.closest('#bkImport')){ bkImportFile(); return; }
-    if(e.target.closest('#bkSync')){ showToast('Syncing…'); syReconcile(activeLibrary, true).then(() => setTimeout(openBackups, 1500)); return; }
+    if(e.target.closest('#bkSync')){
+      showToast('Syncing…'); syLoadWaiting();
+      Promise.all(['english', 'arabic'].filter(l => l === activeLibrary || libraries[l]).map(l => syReconcile(l, true))).then(() => setTimeout(openBackups, 1500));
+      return;
+    }
     if(e.target.closest('#bkNow')){ bkSave(activeLibrary, 'saved by you').then(() => { showToast('Backup saved'); openBackups(); }); return; }
     const rb = e.target.closest('[data-bk]');
     if(rb){ restoreBackup(+rb.dataset.bk); return; }
