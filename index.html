@@ -17,6 +17,8 @@
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Outfit:wght@400;500;600;700&display=swap" rel="stylesheet">
+<!-- Cairo: used only for Arabic letters (it comes after the English fonts below, so English text looks exactly as before) -->
+<link href="https://fonts.googleapis.com/css2?family=Cairo:wght@400;500;600;700&display=swap" rel="stylesheet">
 <link href="https://fonts.googleapis.com/css2?family=Bebas+Neue&family=IBM+Plex+Mono:wght@400;500;600&family=Source+Sans+3:wght@400;500;600;700&display=swap" rel="stylesheet">
 <style>
   :root{
@@ -33,9 +35,9 @@
     --line:#2a2f42;
     --radius:6px;
     --shadow: 0 12px 28px -12px rgba(0,0,0,0.65);
-    --font-display: 'Bebas Neue', sans-serif;
-    --font-body: 'Source Sans 3', sans-serif;
-    --font-mono: 'IBM Plex Mono', monospace;
+    --font-display: 'Bebas Neue', 'Cairo', sans-serif;
+    --font-body: 'Source Sans 3', 'Cairo', sans-serif;
+    --font-mono: 'IBM Plex Mono', 'Cairo', monospace;
   }
 
   *{box-sizing:border-box;}
@@ -75,7 +77,7 @@
     --m-green-dim: #275a3f;
     --m-amber: #e8c15a;
     --m-line: #16362578;
-    --m-font: 'IBM Plex Mono', monospace;
+    --m-font: 'IBM Plex Mono', 'Cairo', monospace;
   }
 
   /* ===== SAMARITAN GATE ===== */
@@ -84,7 +86,7 @@
     background:
       repeating-linear-gradient(0deg, rgba(0,0,0,0.045) 0px, rgba(0,0,0,0.045) 1px, transparent 1px, transparent 3px),
       radial-gradient(ellipse at 50% 45%, #f4f6f4 0%, #e4e7e4 45%, #c9cdca 100%);
-    color:#0a0a0a; font-family:'Montserrat','Questrial','Helvetica Neue',Arial,sans-serif;
+    color:#0a0a0a; font-family:'Montserrat','Cairo','Questrial','Helvetica Neue',Arial,sans-serif;
     display:flex; flex-direction:column; align-items:center; justify-content:center;
     padding:24px; transition:opacity .6s ease; cursor:text;
   }
@@ -417,6 +419,9 @@
     font-size:16px; cursor:pointer; line-height:1; padding:0 2px;
   }
   .archive-search.has-text .clear-btn{ display:block; }
+  .sort-select{ flex:none; max-width:44%; background:transparent; border:0; border-left:1px solid var(--line); padding:2px 0 2px 10px; color:var(--ink-dim); font:600 13px var(--font-body); cursor:pointer; }
+  .sort-select:focus{ outline:none; } .sort-select:focus-visible{ outline:2px solid var(--gold); }
+  .archive-search.sorted .sort-select{ color:var(--ink); }
 
   .search-results{
     position:relative;
@@ -542,6 +547,12 @@
   .tv-status-bar.purple{ background:#8a2be2; }
   .tv-status-bar.green{ background:#6cc22a; }
   .tv-status-bar.red{ background:#e0392b; }
+  /* how much of a show you've watched, and how many aired episodes are new (read from your ticks, never changes them) */
+  .ep-prog{ position:absolute; left:0; right:0; bottom:0; height:5px; background:rgba(0,0,0,.45); z-index:7; pointer-events:none; }
+  .ep-prog.above-bar{ bottom:8px; }
+  .ep-prog i{ display:block; height:100%; background:var(--gold); }
+  .ep-new{ position:absolute; left:6px; bottom:14px; z-index:7; pointer-events:none; background:var(--gold); color:#000; border-radius:999px; padding:2px 8px; font:700 11px var(--font-body); letter-spacing:.02em; box-shadow:0 1px 4px rgba(0,0,0,.35); }
+  .ep-new.above-bar{ bottom:22px; }
   .poster-card.dragging{
     z-index:500; box-shadow:0 20px 40px rgba(0,0,0,0.5);
     transform:scale(1.06) rotate(-1.5deg); transition:none; cursor:grabbing;
@@ -704,6 +715,8 @@
     white-space:nowrap;
   }
   .toast.show{ opacity:1; transform:translateX(-50%) translateY(0); }
+  .toast.show.has-undo{ pointer-events:auto; }
+  .toast-undo{ margin-left:12px; background:var(--gold); color:#000; border:0; border-radius:999px; padding:4px 12px; font:700 12px var(--font-display); letter-spacing:.05em; text-transform:uppercase; cursor:pointer; vertical-align:middle; }
 
   footer{
     text-align:center;
@@ -793,6 +806,20 @@
   .flip-face .sub{ font-family:var(--font-mono); font-size:9px; color:var(--ink-faint); margin-top:6px; }
   .flip-back{ transform:rotateY(180deg); }
   .stats-hint{ font-family:var(--font-mono); font-size:10px; color:var(--ink-faint); margin-top:16px; }
+  .st-more{ margin-top:22px; text-align:left; }
+  .st-tots{ display:grid; grid-template-columns:repeat(4, 1fr); gap:8px; }
+  .st-tot{ background:var(--card); border:1px solid var(--line); border-radius:var(--radius); padding:10px 4px; text-align:center; }
+  .st-tot b{ display:block; font-family:var(--font-display); font-size:24px; color:var(--gold); line-height:1.1; }
+  .st-tot span{ display:block; font-family:var(--font-mono); font-size:9px; letter-spacing:.04em; text-transform:uppercase; color:var(--ink-dim); margin-top:4px; }
+  .st-h{ font-family:var(--font-mono); font-size:11px; letter-spacing:.05em; text-transform:uppercase; color:var(--ink-dim); margin:18px 0 6px; }
+  .st-list{ list-style:none; margin:0; padding:0; }
+  .st-list li{ display:flex; align-items:center; gap:10px; padding:7px 2px; border-bottom:1px solid var(--line); font-family:var(--font-body); font-size:14px; color:var(--ink); }
+  .st-rank{ width:18px; flex:none; color:var(--ink-faint); font-size:12px; text-align:right; }
+  .st-name{ flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .st-val{ flex:none; color:var(--ink-dim); font-size:13px; }
+  .st-bar{ flex:none; width:70px; height:5px; border-radius:3px; background:var(--line); overflow:hidden; }
+  .st-bar i{ display:block; height:100%; background:var(--gold); }
+  @media (max-width:480px){ .st-tots{ grid-template-columns:repeat(2, 1fr); } }
 
   /* ---------- Detail modal ---------- */
   .detail-modal-card{ max-width:640px; text-align:left; padding:0; overflow:hidden; max-height:88vh; overflow-y:auto; }
@@ -978,7 +1005,7 @@
     --gold:#ffd500; --gold-dim:#b89600; --brick:#e60012;
     --ink:#0b0b0b; --ink-dim:#555; --ink-faint:#8c8c8c; --line:#e1e1e1;
     --radius:8px; --shadow:0 6px 16px -10px rgba(0,0,0,.4);
-    --font-display:'Outfit',sans-serif; --font-body:'Outfit',sans-serif; --font-mono:'Outfit',sans-serif;
+    --font-display:'Outfit','Cairo',sans-serif; --font-body:'Outfit','Cairo',sans-serif; --font-mono:'Outfit','Cairo',sans-serif;
     --nav-h:74px;
   }
   html{ background:var(--bg); }
@@ -1004,6 +1031,10 @@
   .nav-btn svg{ width:28px; height:28px; stroke:currentColor; fill:none; stroke-width:1.9; stroke-linecap:round; stroke-linejoin:round; }
   .nav-btn.active{ color:#000; } .nav-btn.active svg{ stroke-width:2.3; }
   .nav-btn:active svg{ transform:scale(.92); }
+  .nav-btn{ position:relative; }
+  .nav-dot{ position:absolute; top:7px; left:calc(50% + 9px); width:11px; height:11px; border-radius:50%; background:#f29900; border:2px solid #fff; pointer-events:none; }
+  .sync-note{ display:block; width:calc(100% - 32px); margin:14px 16px 0; background:#fff4e0; color:#5a3a00; border:1px solid #f2c27a; border-radius:12px; padding:10px 14px; font:500 14px var(--font-body); text-align:left; cursor:pointer; }
+  .nav-dot[hidden], .sync-note[hidden]{ display:none; }
 
   /* --- shared layout --- */
   .controls{ margin:10px auto 0; padding:0 12px; max-width:1200px; }
@@ -1026,6 +1057,7 @@
   .cat-section-header{ font:700 22px var(--font-display); color:#000; border-bottom:0; padding-bottom:0; margin:6px 2px 10px; letter-spacing:0; }
   .cat-section-count{ color:#8c8c8c; font-weight:600; }
   .tv-status-bar{ height:10px; }
+  .ep-prog.above-bar{ bottom:10px; } .ep-new.above-bar{ bottom:24px; }
   .empty-state{ text-align:center; padding:70px 20px 40px; }
   .empty-state .big{ font:700 28px var(--font-display); color:#000; margin-bottom:6px; }
   .es-art{ width:150px; height:150px; margin:14px auto 18px; border-radius:50%; background:var(--gold); display:flex; align-items:center; justify-content:center; }
@@ -1061,6 +1093,8 @@
   .up-meta{ min-width:0; flex:1; } .up-meta .t{ font:700 17px var(--font-display); } .up-meta .e{ font:400 14px var(--font-body); color:#666; margin-top:2px; }
   .up-date{ text-align:right; font:700 15px var(--font-display); white-space:nowrap; }
   .up-date .chip{ display:inline-block; background:var(--gold); border-radius:999px; padding:3px 10px; font-size:12px; margin-top:5px; }
+  .up-left{ font:600 12px var(--font-body); color:#8a6d00; margin-top:3px; }
+  .up-tick{ width:42px; height:42px; } .up-tick svg{ width:22px; height:22px; fill:none; stroke:currentColor; stroke-linecap:round; stroke-linejoin:round; }
   .up-empty{ text-align:center; padding:70px 24px; color:#555; font:400 18px var(--font-body); }
   .up-empty b{ display:block; font:700 26px var(--font-display); color:#000; margin-bottom:8px; }
 
@@ -1438,7 +1472,7 @@
 
   <div class="ticket-window">
     <span class="icon">&#9906;</span>
-    <input id="searchInput" type="text" placeholder="Add a title… search here" autocomplete="off">
+    <input id="searchInput" type="text" dir="auto" placeholder="Add a title… search here" autocomplete="off">
   </div>
   <div class="search-results" id="searchResults"></div>
 
@@ -1446,8 +1480,15 @@
 
   <div class="archive-search" id="archiveSearchWrap">
     <span class="icon">&#128269;</span>
-    <input id="archiveSearchInput" type="text" placeholder="Find a title you already added…" autocomplete="off">
+    <input id="archiveSearchInput" type="text" dir="auto" placeholder="Find a title you already added…" autocomplete="off">
     <button type="button" class="clear-btn" id="archiveSearchClear" aria-label="Clear search">&times;</button>
+    <select id="sortSelect" class="sort-select" aria-label="Sort the titles on screen" title="Sort (only changes what you see; your own order is kept)">
+      <option value="my">My order</option>
+      <option value="az">Title A&ndash;Z</option>
+      <option value="new">Newest first</option>
+      <option value="old">Oldest first</option>
+      <option value="rating">TMDB rating</option>
+    </select>
   </div>
 
   <div class="util-bar">
@@ -1503,29 +1544,29 @@
     <div class="branding-section-title">Main Title</div>
     <div class="branding-field">
       <label for="brandTitle1">First word</label>
-      <input type="text" id="brandTitle1">
+      <input type="text" id="brandTitle1" dir="auto">
     </div>
     <div class="branding-field">
       <label for="brandTitle2">Second word (gold)</label>
-      <input type="text" id="brandTitle2">
+      <input type="text" id="brandTitle2" dir="auto">
     </div>
     <div class="branding-section-title">English Archive</div>
     <div class="branding-field">
       <label for="brandEnglishTabLabel">Tab label</label>
-      <input type="text" id="brandEnglishTabLabel">
+      <input type="text" id="brandEnglishTabLabel" dir="auto">
     </div>
     <div class="branding-field">
       <label for="brandEnglishSubtitle">Subtitle</label>
-      <input type="text" id="brandEnglishSubtitle">
+      <input type="text" id="brandEnglishSubtitle" dir="auto">
     </div>
     <div class="branding-section-title">Arabic Archive</div>
     <div class="branding-field">
       <label for="brandArabicTabLabel">Tab label</label>
-      <input type="text" id="brandArabicTabLabel">
+      <input type="text" id="brandArabicTabLabel" dir="auto">
     </div>
     <div class="branding-field">
       <label for="brandArabicSubtitle">Subtitle</label>
-      <input type="text" id="brandArabicSubtitle">
+      <input type="text" id="brandArabicSubtitle" dir="auto">
     </div>
     <button type="button" class="branding-save-btn" id="brandingSaveBtn">Save</button>
   </div>
@@ -1548,7 +1589,7 @@
 </main>
 
 <footer>Personal archive · posters via TMDB</footer>
-<div class="toast" id="toast"></div>
+<div class="toast" id="toast" role="status" aria-live="polite"></div>
 <section class="view" id="viewExplore">
   <div id="exploreSearchSlot"></div>
   <div class="ex-toolbar">
@@ -1724,6 +1765,7 @@ const itemsDocRef = doc(db, "tracker", "items");
   const archiveSearchInput = document.getElementById('archiveSearchInput');
   const archiveSearchClear = document.getElementById('archiveSearchClear');
   const archiveSearchWrap = document.getElementById('archiveSearchWrap');
+  const sortSelect = document.getElementById('sortSelect');
   const searchResults = document.getElementById('searchResults');
   const toastEl = document.getElementById('toast');
 
@@ -1776,6 +1818,7 @@ const itemsDocRef = doc(db, "tracker", "items");
   // same reversal used by the one-time Finished/Favourites fix, but available
   // any time, on any category, in either library. Undoable like everything else.
   function flipCurrentCategoryOrder(){
+    if(sortMode(state.activeType) !== 'my'){ showToast('Set Sort to “My order” first, so you can see the flip'); return; }
     if(state.activeFilter === 'all'){
       showToast('Pick a specific category first, not "All"');
       return;
@@ -1888,11 +1931,27 @@ const itemsDocRef = doc(db, "tracker", "items");
     return 'x' + Math.random().toString(36).slice(2,10) + Date.now().toString(36);
   }
 
-  function showToast(msg){
+  // opts.undo: the message gets an Undo button that takes back the action just made (and only that one).
+  // Longer messages stay up longer, so there is time to read them.
+  function showToast(msg, opts){
     toastEl.textContent = msg;
+    toastEl.classList.remove('has-undo');
+    const entry = opts && opts.undo ? undoStack[undoStack.length - 1] : null;
+    if(entry){
+      const b = document.createElement('button');
+      b.type = 'button'; b.className = 'toast-undo'; b.textContent = 'Undo';
+      b.addEventListener('click', () => {
+        toastEl.classList.remove('show', 'has-undo');
+        if(undoStack[undoStack.length - 1] === entry) performUndo();
+        else showToast('Something else changed since — use Undo on the Profile screen');
+      });
+      toastEl.appendChild(b);
+      toastEl.classList.add('has-undo');
+    }
     toastEl.classList.add('show');
     clearTimeout(showToast._t);
-    showToast._t = setTimeout(()=> toastEl.classList.remove('show'), 2200);
+    const ms = entry ? 6000 : Math.min(7000, Math.max(2200, String(msg).length * 55));
+    showToast._t = setTimeout(()=> toastEl.classList.remove('show', 'has-undo'), ms);
   }
 
   // ---------- Storage ----------
@@ -2955,10 +3014,10 @@ const itemsDocRef = doc(db, "tracker", "items");
     const url = `${TMDB_BASE}/search/multi?api_key=${TMDB_KEY}&query=${encodeURIComponent(query)}${tmdbLangParam()}`;
     try{
       const r = await fetch(url);
-      if(!r.ok) return [];
+      if(!r.ok) return null;                 // null = TMDB couldn't be reached (not the same as "no matches")
       const data = await r.json();
       return (data.results || []).filter(x => x.media_type === 'movie' || x.media_type === 'tv').slice(0,8);
-    }catch(e){ return []; }
+    }catch(e){ return null; }
   }
 
   async function tmdbMovieDetails(id, library = activeLibrary){
@@ -3084,6 +3143,9 @@ const itemsDocRef = doc(db, "tracker", "items");
   let pillJustDragged = false;
 
   function renderFilters(){
+    const sm = sortMode(state.activeType);
+    sortSelect.value = sm;
+    archiveSearchWrap.classList.toggle('sorted', sm !== 'my');
     const cats = orderedFiltersForType(state.activeType);
     filterRow.innerHTML = '';
     cats.forEach(c => {
@@ -3093,7 +3155,7 @@ const itemsDocRef = doc(db, "tracker", "items");
       const btn = document.createElement('button');
       btn.className = 'filter-pill' + (state.activeFilter === c.key ? ' active' : '');
       btn.dataset.key = c.key;
-      btn.innerHTML = `${htmlSafe(c.label)} <span class="count">${count}</span>`;
+      btn.innerHTML = `<bdi>${htmlSafe(c.label)}</bdi> <span class="count">${count}</span>`;
       btn.addEventListener('click', () => {
         if(pillJustDragged){ pillJustDragged = false; return; }
         state.activeFilter = c.key;
@@ -3456,16 +3518,54 @@ const itemsDocRef = doc(db, "tracker", "items");
     return true;
   }
 
+  // "Find a title you already added": ignores capitals, accents (é = e), spaces and punctuation (spider man = Spider-Man),
+  // Arabic letter forms (أ إ آ = ا, ة = ه, ى = ي, ؤ = و, ئ = ي) and Arabic vowel marks. A 4-digit search also finds that year.
+  function searchKey(s){
+    return String(s ?? '').normalize('NFD').toLowerCase()
+      .replace(/[\u0300-\u036f\u064b-\u065f\u0670\u0640]/g, '')
+      .replace(/[\u0623\u0625\u0622\u0671]/g, '\u0627').replace(/\u0629/g, '\u0647').replace(/\u0649/g, '\u064a').replace(/\u0624/g, '\u0648').replace(/\u0626/g, '\u064a')
+      .replace(/[^\p{L}\p{N}]+/gu, '');
+  }
+  function archiveMatcher(query){
+    const raw = String(query || '').trim(), k = searchKey(raw);
+    if(!raw) return null;
+    const year = /^\d{4}$/.test(raw) ? +raw : null;
+    if(!k && year === null){ const low = raw.toLowerCase(); return i => String(i.title ?? '').toLowerCase().includes(low); }   // only punctuation typed
+    return i => (k && searchKey(i.title).includes(k)) || (year !== null && +i.year === year);
+  }
+  // ---- Sort: changes only what you see. Your saved order is never touched. The choice (one for movies, one for shows)
+  // is kept on this phone only, never in the cloud. Dragging posters is off while a sort other than "My order" is on.
+  const SORT_KEY = `${STORAGE_KEY}-sort`;
+  const SORT_MODES = ['my', 'az', 'new', 'old', 'rating'];
+  function sortMode(type){
+    try{ const v = JSON.parse(localStorage.getItem(SORT_KEY) || '{}')[type]; return SORT_MODES.includes(v) ? v : 'my'; }catch(e){ return 'my'; }
+  }
+  function setSortMode(type, mode){
+    try{ const all = JSON.parse(localStorage.getItem(SORT_KEY) || '{}'); all[type] = mode; localStorage.setItem(SORT_KEY, JSON.stringify(all)); }catch(e){}
+  }
+  function sortForScreen(list){
+    const mode = sortMode(state.activeType);
+    if(mode === 'my') return list;
+    const col = new Intl.Collator(activeLibrary === 'arabic' ? 'ar' : 'en', {sensitivity: 'base', numeric: true, ignorePunctuation: true});
+    const yr = i => Number.isFinite(+i.year) && i.year !== null && i.year !== '' ? +i.year : null;
+    const cmp = {
+      az: (a, b) => col.compare(String(a.title ?? ''), String(b.title ?? '')),
+      new: (a, b) => (yr(a) === null) - (yr(b) === null) || (yr(b) || 0) - (yr(a) || 0),
+      old: (a, b) => (yr(a) === null) - (yr(b) === null) || (yr(a) || 0) - (yr(b) || 0),
+      rating: (a, b) => (!a.detailRating) - (!b.detailRating) || (b.detailRating || 0) - (a.detailRating || 0)
+    }[mode];
+    return list.slice().sort(cmp);     // a copy: the saved list keeps its order
+  }
   function visibleItems(){
-    const q = state.archiveQuery.trim().toLowerCase();
+    const match = archiveMatcher(state.archiveQuery);
     let ordered;
     if(state.activeFilter === 'all'){
       ordered = state.items.filter(i => i.type === state.activeType);
     }else{
       ordered = orderedBucket(state.activeType, state.activeFilter);
     }
-    if(q) ordered = ordered.filter(i => String(i.title ?? '').toLowerCase().includes(q));
-    return ordered;
+    if(match) ordered = ordered.filter(match);
+    return sortForScreen(ordered);
   }
 
   function renderStats(){
@@ -3622,6 +3722,33 @@ const itemsDocRef = doc(db, "tracker", "items");
       art.appendChild(bar);
     }
   }
+  // A show's progress, as the title page counts it: episodes ticked, and episodes aired so far.
+  function showProgress(item){
+    if(item.type !== 'tv' || item.epw === undefined) return null;
+    const st = dtSeriesState(item);
+    if(!st.aired) return null;
+    return {ticked: Math.min(st.ticked, st.aired), aired: st.aired};
+  }
+  // a thin bar while you're part-way through a show; "3 new" on an Up to date show with aired episodes not ticked yet
+  function applyProgress(card, item){
+    card.querySelectorAll('.ep-prog, .ep-new').forEach(el => el.remove());
+    const art = card.querySelector('.poster-art'), p = showProgress(item);
+    if(!art || !p) return;
+    const above = art.querySelector('.tv-status-bar') ? ' above-bar' : '';
+    if(p.ticked > 0 && p.ticked < p.aired){
+      const bar = document.createElement('div');
+      bar.className = 'ep-prog' + above;
+      bar.innerHTML = '<i style="width:' + Math.round(p.ticked / p.aired * 100) + '%"></i>';
+      bar.setAttribute('aria-label', p.ticked + ' of ' + p.aired + ' episodes watched'); bar.setAttribute('role', 'img');
+      art.appendChild(bar);
+    }
+    if(item.category === 'up_to_date' && p.aired > p.ticked){
+      const b = document.createElement('div');
+      b.className = 'ep-new' + above;
+      b.textContent = (p.aired - p.ticked) + ' new';
+      art.appendChild(b);
+    }
+  }
   function scheduleStatusBackfill(){
     clearTimeout(statusBackfillTimer);
     statusBackfillTimer = setTimeout(runStatusBackfill, 500);
@@ -3640,7 +3767,7 @@ const itemsDocRef = doc(db, "tracker", "items");
         if(setShowStatus(item, d)){
           changed = true;
           const card = document.querySelector('.poster-card[data-id="' + item.id + '"]');
-          if(card) applyStatusBar(card, item);
+          if(card){ applyStatusBar(card, item); applyProgress(card, item); }
         }
       }
     }
@@ -3702,9 +3829,13 @@ const itemsDocRef = doc(db, "tracker", "items");
       <button class="remove-btn" title="Remove" aria-label="Remove ${escapeHtml(item.title)}">&times;</button>
     `;
     applyStatusBar(card, item);
+    applyProgress(card, item);
     if(needsShowStatus(item)) scheduleStatusBackfill();
     card.querySelector('.remove-btn').addEventListener('click', (e) => {
       e.stopPropagation();
+      // ask first only when there is progress that would be lost (the same rule as the tick box in add-search)
+      const it = state.items.find(i => i.id === item.id) || item;
+      if(hasProgress(it) && !confirm('Remove "' + it.title + '" from your archive?\n\nIts status and watched episodes go with it. You can bring it back with Undo.')) return;
       removeItem(item.id);
     });
     const catSelect = card.querySelector('.cat-select');
@@ -3735,10 +3866,10 @@ const itemsDocRef = doc(db, "tracker", "items");
 
   // Items of one type+category, in on-screen order, honoring the archive search box.
   function itemsForCategory(type, category){
-    const q = state.archiveQuery.trim().toLowerCase();
+    const match = archiveMatcher(state.archiveQuery);
     let list = orderedBucket(type, category);
-    if(q) list = list.filter(i => String(i.title ?? '').toLowerCase().includes(q));
-    return list;
+    if(match) list = list.filter(match);
+    return sortForScreen(list);
   }
 
   function renderGrid(){
@@ -3757,7 +3888,7 @@ const itemsDocRef = doc(db, "tracker", "items");
 
         const section = document.createElement('div');
         section.className = 'cat-section';
-        section.innerHTML = `<div class="cat-section-header">${escapeHtml(cat.label)} <span class="cat-section-count">${items.length}</span></div>`;
+        section.innerHTML = `<div class="cat-section-header"><bdi>${escapeHtml(cat.label)}</bdi> <span class="cat-section-count">${items.length}</span></div>`;
 
         const sectionGrid = document.createElement('div');
         sectionGrid.className = 'grid cat-section-grid';
@@ -3835,7 +3966,7 @@ const itemsDocRef = doc(db, "tracker", "items");
     renderFilters();
     renderGrid();
     renderStats();
-    showToast(`Moved "${item.title}" to ${labelForCat(item.type, newCat)}` + (clearTicks ? ' and cleared its watched episodes' : ''));
+    showToast(`Moved "${item.title}" to ${labelForCat(item.type, newCat)}` + (clearTicks ? ' and cleared its watched episodes' : ''), {undo: true});
     machineLog(`Moved "${item.title}" → ${labelForCat(item.type, newCat)}.`);
   }
 
@@ -3884,6 +4015,7 @@ const itemsDocRef = doc(db, "tracker", "items");
     card.addEventListener('pointerdown', (e) => {
       if(e.button !== undefined && e.button !== 0) return; // left mouse button only
       if(e.target.closest('.cat-select') || e.target.closest('.remove-btn')) return;
+      if(sortMode(state.activeType) !== 'my') return;      // sorted on screen: dragging would not mean "move it here"
 
       const pointerId = e.pointerId;
       const isTouch = e.pointerType === 'touch';
@@ -4055,6 +4187,9 @@ const itemsDocRef = doc(db, "tracker", "items");
     });
   }
 
+  // a title you have made progress on: ticked episodes, or moved past "not watched yet"
+  function hasProgress(it){ return (it.type === 'tv' && epTickedCount(it) > 0) || !['unwatched', 'havent_started'].includes(it.category); }
+
   function removeItem(id){
     const index = state.items.findIndex(i => i.id === id);
     if(index === -1) return;
@@ -4065,7 +4200,7 @@ const itemsDocRef = doc(db, "tracker", "items");
     renderFilters();
     renderGrid();
     renderStats();
-    showToast(`Removed "${item.title}" — tap Undo to bring it back`);
+    showToast(`Removed "${item.title}"`, {undo: true});
     machineLog(`Removed "${item.title}" from the archive.`);
   }
 
@@ -4117,7 +4252,7 @@ const itemsDocRef = doc(db, "tracker", "items");
       const mine = ++searchSeq;
       const results = await tmdbSearchMulti(q);
       if(mine !== searchSeq || searchInput.value.trim() !== q) return;   // a newer search was started meanwhile
-      currentResults = results;
+      currentResults = results || [];
       searchKbdIndex = -1;
       renderSearchResults(results);
     }, 320);
@@ -4149,6 +4284,11 @@ const itemsDocRef = doc(db, "tracker", "items");
   }
 
   function renderSearchResults(results){
+    if(!results){
+      searchResults.innerHTML = `<div class="search-empty">${navigator.onLine === false ? 'You\u2019re offline.' : 'Couldn\u2019t reach TMDB.'} Check your connection and try again.</div>`;
+      searchResults.classList.add('open');
+      return;
+    }
     if(!results.length){
       searchResults.innerHTML = `<div class="search-empty">No matches. Try a different spelling.</div>`;
       searchResults.classList.add('open');
@@ -4205,8 +4345,7 @@ const itemsDocRef = doc(db, "tracker", "items");
       addItem({title, year: dateStr ? parseInt(dateStr.slice(0, 4), 10) : new Date().getFullYear(), type: r.media_type, tmdbId: r.id, posterPath: r.poster_path || null});
     }else{
       // untick = remove. Ask first only when there is progress that would be lost.
-      const progress = (it.type === 'tv' && epTickedCount(it) > 0) || !['unwatched', 'havent_started'].includes(it.category);
-      if(progress && !confirm('Remove "' + it.title + '" from your archive?\n\nIts status and watched episodes go with it. You can bring it back with Undo (Profile \u2192 Undo).')) return;
+      if(hasProgress(it) && !confirm('Remove "' + it.title + '" from your archive?\n\nIts status and watched episodes go with it. You can bring it back with Undo (Profile \u2192 Undo).')) return;
       removeItem(it.id);
     }
     srRefreshRows();
@@ -4444,6 +4583,22 @@ const itemsDocRef = doc(db, "tracker", "items");
     return item.epCount || 0;
   }
 
+  // More numbers under the flip cards. Read-only: counted from what is already saved, the same way as the cards.
+  function statsMoreHtml(movies, shows, movieMinutes, tvMinutes){
+    const eps = shows.reduce((sum, i) => sum + effectiveEpisodeCount(i), 0);
+    const finished = state.items.filter(i => i.type === 'tv' && i.category === 'finished').length;
+    const tot = [[eps, 'Episodes watched'], [fmtHours(movieMinutes + tvMinutes), 'Hours in all'], [finished, 'Shows finished'], [movies.length, 'Movies watched']]
+      .map(([n, l]) => '<div class="st-tot"><b>' + htmlSafe(n) + '</b><span>' + l + '</span></div>').join('');
+    const most = shows.map(i => ({i, h: effectiveEpisodeCount(i) * (i.epRuntimeMin || 0)})).filter(x => x.h > 0)
+      .sort((a, b) => b.h - a.h).slice(0, 10)
+      .map((x, k) => '<li><span class="st-rank">' + (k + 1) + '</span><span class="st-name" dir="auto">' + escapeHtml(x.i.title) + '</span><span class="st-val">' + fmtHours(x.h) + ' h</span></li>').join('');
+    const going = state.items.map(i => ({i, p: showProgress(i)})).filter(x => x.p && x.p.ticked > 0 && x.p.ticked < x.p.aired)
+      .map(x => Object.assign(x, {pc: Math.floor(x.p.ticked / x.p.aired * 100)})).sort((a, b) => b.pc - a.pc).slice(0, 10)
+      .map(x => '<li><span class="st-name" dir="auto">' + escapeHtml(x.i.title) + '</span><span class="st-bar"><i style="width:' + x.pc + '%"></i></span><span class="st-val">' + x.pc + '%</span></li>').join('');
+    return '<div class="st-more"><div class="st-tots">' + tot + '</div>' +
+      (most ? '<div class="st-h">Most watched shows</div><ol class="st-list">' + most + '</ol>' : '') +
+      (going ? '<div class="st-h">In progress</div><ul class="st-list">' + going + '</ul>' : '') + '</div>';
+  }
   function renderStatsCards(){
     const movies = watchedMovies();
     const shows = watchedShows();
@@ -4482,6 +4637,7 @@ const itemsDocRef = doc(db, "tracker", "items");
         </div>
       </div>
       <div class="stats-hint">Tap or swipe a card to see hours instead of count</div>
+      ${statsMoreHtml(movies, shows, movieMinutes, tvMinutes)}
     `;
 
     ['movieFlip','tvFlip'].forEach(id => {
@@ -4631,11 +4787,57 @@ const itemsDocRef = doc(db, "tracker", "items");
     const hit = dtSeasonCache[key];
     if(hit && Date.now() - hit.t < DT_TTL) return hit.eps;
     const d = await tmdbSeason(item.tmdbId, s, activeLibrary);
-    if(!d || !Array.isArray(d.episodes)) return null;
     const today = epToday();
+    if(!d || !Array.isArray(d.episodes)){
+      // no connection: the episode list saved on this phone the last time this season was opened (dates checked again today)
+      const saved = await epOfflineGet(key);
+      if(!saved) return null;
+      const eps = saved.map(x => Object.assign({}, x, {aired: !!x.date && x.date <= today}));
+      dtSeasonCache[key] = {t: Date.now() - DT_TTL + 30000, eps};     // try TMDB again in 30 s
+      return eps;
+    }
     const eps = d.episodes.map(x => ({n: x.episode_number, name: x.name || ('Episode ' + x.episode_number), still: x.still_path || null, date: x.air_date || '', runtime: x.runtime || 0, aired: !!x.air_date && x.air_date <= today}));
     dtSeasonCache[key] = {t: Date.now(), eps};
+    epOfflinePut(key, eps);
     return eps;
+  }
+  // ---- episode lists kept on this phone only (its own database, never the cloud), so a season you have opened once can
+  // be ticked with no connection. Only TMDB's episode list is kept (number, name, date, picture, length), not your ticks
+  // and not the TMDB key. The oldest lists go once there are more than EP_OFFLINE_MAX.
+  const EP_OFFLINE_MAX = 3000;
+  let epOfflineDb = null, epOfflinePuts = 0;
+  function epOfflineOpen(){
+    if(epOfflineDb) return epOfflineDb;
+    epOfflineDb = new Promise((res, rej) => {
+      try{
+        const r = indexedDB.open('archive-episodes', 1);
+        r.onupgradeneeded = () => r.result.createObjectStore('seasons', {keyPath: 'k'});
+        r.onsuccess = () => res(r.result);
+        r.onerror = () => rej(r.error);
+      }catch(e){ rej(e); }
+    });
+    epOfflineDb.catch(() => { epOfflineDb = null; });
+    return epOfflineDb;
+  }
+  async function epOfflineGet(key){
+    try{
+      const db = await epOfflineOpen();
+      return await new Promise(res => { const q = db.transaction('seasons').objectStore('seasons').get(key); q.onsuccess = () => res(q.result ? q.result.eps : null); q.onerror = () => res(null); });
+    }catch(e){ return null; }
+  }
+  async function epOfflinePut(key, eps){
+    try{
+      const db = await epOfflineOpen();
+      const keep = eps.map(({n, name, still, date, runtime}) => ({n, name, still, date, runtime}));
+      await new Promise(res => { const tx = db.transaction('seasons', 'readwrite'); tx.objectStore('seasons').put({k: key, t: Date.now(), eps: keep}); tx.oncomplete = tx.onerror = tx.onabort = () => res(); });
+      if(++epOfflinePuts % 50 === 0) epOfflineTrim(db);
+    }catch(e){}
+  }
+  function epOfflineTrim(db){
+    try{
+      const st = db.transaction('seasons', 'readwrite').objectStore('seasons'), all = st.getAll();
+      all.onsuccess = () => { const rows = all.result || []; if(rows.length > EP_OFFLINE_MAX) rows.sort((a, b) => a.t - b.t).slice(0, rows.length - EP_OFFLINE_MAX).forEach(r => st.delete(r.k)); };
+    }catch(e){}
   }
   async function epLoadShow(item){
     const lib = activeLibrary;
@@ -4837,7 +5039,7 @@ const itemsDocRef = doc(db, "tracker", "items");
         <div class="dt-info">
           <span class="dt-i">${DT_ICON.cal}<span>${escapeHtml(dateStr)}</span></span>
           <span class="dt-i">${DT_ICON.eye}<span id="dtStatus">${escapeHtml(st.label)}</span></span>
-          <button type="button" class="ep-check dt-big ${st.on ? 'on' : ''}" id="dtSeriesCheck" aria-label="${isTv ? 'Mark whole series as watched' : 'Mark as watched'}">${DT_ICON.check}</button>
+          <button type="button" class="ep-check dt-big ${st.on ? 'on' : ''}" id="dtSeriesCheck" aria-label="${isTv ? 'Mark whole series as watched' : 'Mark as watched'}" aria-pressed="${!!st.on}">${DT_ICON.check}</button>
         </div>
         <div class="dt-tabs">
           <button type="button" data-tab="about" class="${detailTab === 'about' ? 'on' : ''}">About</button>
@@ -4933,7 +5135,7 @@ const itemsDocRef = doc(db, "tracker", "items");
     pane.innerHTML = `
       <div class="dt-sec"><div class="dt-lbl">${isTv ? 'Show' : 'Movie'} info</div>
         ${item.detailRating ? `<div class="dt-rating">&#9733; ${htmlSafe(item.detailRating)}/10 <span>TMDB</span></div>` : ''}
-        <div class="dt-over" dir="auto">${escapeHtml(item.detailOverview || 'No summary available for this title.')}</div></div>
+        <div class="dt-over" dir="auto">${escapeHtml(item.detailOverview || (item.detailFetched || !item.tmdbId ? 'No summary available for this title.' : 'Couldn\u2019t load the details. Check your connection and open the title again.'))}</div></div>
       <div id="dtTrailer"></div>
       ${cast}
       ${isTv ? `<div class="dt-sec"><div class="dt-lbl">Your status</div><select id="detailCatSelect">${cats.map(c => `<option value="${htmlSafe(c.key)}" ${item.category === c.key ? 'selected' : ''}>${escapeHtml(c.label)}</option>`).join('')}</select></div>` : ''}`;
@@ -4980,7 +5182,7 @@ const itemsDocRef = doc(db, "tracker", "items");
     const el = dtSeasonEl(s.n); if(!el) return;
     const st = dtSeasonStats(item, s.n, s.count);
     const cls = (st.aired > 0 && st.ticked >= st.aired) ? 'on' : (st.ticked > 0 ? 'part' : '');
-    el.querySelector('.ep-s-head').innerHTML = `<span class="ep-s-name">${escapeHtml(s.name)}</span><span class="ep-chev ${dtOpenSeasons.has(s.n) ? 'open' : ''}">${DT_ICON.down}</span><span class="ep-s-count">${htmlSafe(st.ticked)}/${htmlSafe(s.count)}</span><button type="button" class="ep-check ${cls}" data-sc="${htmlSafe(s.n)}" aria-label="Mark season as watched">${DT_ICON.check}</button>`;
+    el.querySelector('.ep-s-head').innerHTML = `<span class="ep-s-name">${escapeHtml(s.name)}</span><span class="ep-chev ${dtOpenSeasons.has(s.n) ? 'open' : ''}">${DT_ICON.down}</span><span class="ep-s-count">${htmlSafe(st.ticked)}/${htmlSafe(s.count)}</span><button type="button" class="ep-check ${cls}" data-sc="${htmlSafe(s.n)}" aria-label="${escapeHtml('Mark all of ' + s.name + ' as watched')}" aria-pressed="${cls === 'on'}">${DT_ICON.check}</button>`;
   }
   async function dtOpenSeason(item, n, force){
     const el = dtSeasonEl(n); if(!el) return;
@@ -5004,11 +5206,12 @@ const itemsDocRef = doc(db, "tracker", "items");
     return `<div class="ep-row ${e.aired ? '' : 'unaired'}" data-e="${htmlSafe(e.n)}">
       ${e.still ? `<img class="ep-still" src="${IMG_BASE}${htmlSafe(e.still)}" alt="" loading="lazy" decoding="async">` : '<div class="ep-still"></div>'}
       <div class="ep-info"><div class="ep-code">${htmlSafe(code)}</div><div class="ep-title" dir="auto">${escapeHtml(e.name)}</div><div class="ep-date">${escapeHtml(sub)}</div></div>
-      ${e.aired ? `<button type="button" class="ep-check ${on ? 'on' : ''}" data-ep="${htmlSafe(n)}|${htmlSafe(e.n)}" aria-label="Mark episode as watched">${DT_ICON.check}</button>` : ''}
+      ${e.aired ? `<button type="button" class="ep-check ${on ? 'on' : ''}" data-ep="${htmlSafe(n)}|${htmlSafe(e.n)}" aria-label="${htmlSafe('Mark ' + code.replace(' | ', '') + ' as watched')}" aria-pressed="${on}">${DT_ICON.check}</button>` : ''}
     </div>`;
   }
   function dtAfterChange(item){
     persist();
+    document.querySelectorAll('.poster-card[data-id="' + item.id + '"]').forEach(c => applyProgress(c, item));
     dtSeasons.forEach(s => dtDrawSeasonHead(item, s));
     dtRefreshNext(item);
     dtRefreshInfo(item);
@@ -5018,7 +5221,7 @@ const itemsDocRef = doc(db, "tracker", "items");
     const st = dtSeriesState(item);
     const lab = document.getElementById('dtStatus'), btn = document.getElementById('dtSeriesCheck');
     if(lab) lab.textContent = st.label;
-    if(btn) btn.classList.toggle('on', st.on);
+    if(btn){ btn.classList.toggle('on', st.on); btn.setAttribute('aria-pressed', String(!!st.on)); }
   }
   function dtToggleEpisode(item, n, e){
     const set = epGet(item, n);
@@ -5026,7 +5229,7 @@ const itemsDocRef = doc(db, "tracker", "items");
     epPut(item, n, set);
     const seasonEl = dtSeasonEl(n);           // look inside this season only: other open seasons have the same episode numbers
     const row = seasonEl && seasonEl.querySelector(`.ep-row[data-e="${e}"] .ep-check`);
-    if(row){ row.classList.toggle('on', set.has(e)); dtPop(row); }
+    if(row){ row.classList.toggle('on', set.has(e)); row.setAttribute('aria-pressed', String(set.has(e))); dtPop(row); }
     dtAfterChange(item);
   }
   async function dtToggleSeason(item, n){
@@ -5085,7 +5288,7 @@ const itemsDocRef = doc(db, "tracker", "items");
         box.innerHTML = `<div class="ep-h">${any ? 'Up next' : 'Start tracking'}</div>
           <div class="ep-row next">${nxt.still ? `<img class="ep-still" src="${IMG_BASE}${htmlSafe(nxt.still)}" alt="" decoding="async">` : '<div class="ep-still"></div>'}
           <div class="ep-info"><div class="ep-code">S${htmlSafe(String(s.n).padStart(2, '0'))} | E${htmlSafe(String(nxt.n).padStart(2, '0'))}</div><div class="ep-title" dir="auto">${escapeHtml(nxt.name)}</div></div>
-          <button type="button" class="ep-check" data-ep="${htmlSafe(s.n)}|${htmlSafe(nxt.n)}" aria-label="Mark episode as watched">${DT_ICON.check}</button></div>`;
+          <button type="button" class="ep-check" data-ep="${htmlSafe(s.n)}|${htmlSafe(nxt.n)}" aria-label="${htmlSafe('Mark S' + String(s.n).padStart(2, '0') + 'E' + String(nxt.n).padStart(2, '0') + ' as watched')}" aria-pressed="false">${DT_ICON.check}</button></div>`;
         return;
       }
     }
@@ -5392,7 +5595,7 @@ const itemsDocRef = doc(db, "tracker", "items");
           <div class="cat-row" data-type="${type}" data-key="${htmlSafe(c.key)}">
             ${isAll
               ? `<span class="cat-all-label">All</span>`
-              : `<input type="text" class="cat-label-input" value="${escapeHtml(c.label)}">`
+              : `<input type="text" class="cat-label-input" dir="auto" value="${escapeHtml(c.label)}">`
             }
             ${isCore
               ? `<span class="cat-core-tag">${isAll ? 'always shown' : 'built-in'}</span>`
@@ -5405,7 +5608,7 @@ const itemsDocRef = doc(db, "tracker", "items");
         <div class="cat-section-title">${heading}</div>
         <div class="cat-rows" data-type="${type}">${rows}</div>
         <div class="cat-add-row">
-          <input type="text" class="cat-new-input" data-type="${type}" placeholder="New ${type === 'movie' ? 'movie' : 'TV'} category…">
+          <input type="text" class="cat-new-input" dir="auto" data-type="${type}" placeholder="New ${type === 'movie' ? 'movie' : 'TV'} category…">
           <button type="button" class="cat-add-btn" data-type="${type}">Add</button>
         </div>
       `;
@@ -5497,17 +5700,27 @@ const itemsDocRef = doc(db, "tracker", "items");
   });
 
   // ---------- Archive search (find titles already in your list) ----------
+  // the posters are redrawn after a short pause in typing, not on every letter
+  let archiveSearchTimer = null;
   archiveSearchInput.addEventListener('input', () => {
     state.archiveQuery = archiveSearchInput.value;
     archiveSearchWrap.classList.toggle('has-text', state.archiveQuery.trim().length > 0);
-    renderGrid();
+    clearTimeout(archiveSearchTimer);
+    archiveSearchTimer = setTimeout(renderGrid, 150);
   });
   archiveSearchClear.addEventListener('click', () => {
+    clearTimeout(archiveSearchTimer);
     archiveSearchInput.value = '';
     state.archiveQuery = '';
     archiveSearchWrap.classList.remove('has-text');
     renderGrid();
     archiveSearchInput.focus();
+  });
+
+  sortSelect.addEventListener('change', () => {
+    setSortMode(state.activeType, sortSelect.value);
+    archiveSearchWrap.classList.toggle('sorted', sortSelect.value !== 'my');
+    navTransition(renderGrid);
   });
 
   // ---------- Type tabs ----------
@@ -6067,6 +6280,35 @@ const itemsDocRef = doc(db, "tracker", "items");
     shEl('esBtn').addEventListener('click', () => setScreen('explore'));
   })();
 
+  // ---- offline / "not uploaded yet" marker: a dot on the Profile tab and a line at the top of Profile ----
+  // It only reads what the app already knows (the phone's connection, and which libraries still have changes to upload).
+  // A change is normally uploaded within a second or two, so "waiting" shows only once it has waited a while.
+  const SY_WAIT_SHOW_MS = 8000;
+  let shWaitSince = 0;
+  (function(){
+    const nb = document.querySelector('#bottomNav .nav-btn[data-view="profile"]');
+    const dot = document.createElement('span'); dot.className = 'nav-dot'; dot.id = 'syncDot'; dot.hidden = true;
+    nb.appendChild(dot);
+    const note = document.createElement('button'); note.type = 'button'; note.className = 'sync-note'; note.id = 'syncNote'; note.hidden = true;
+    note.addEventListener('click', () => openBackups());
+    shEl('viewProfile').insertBefore(note, shEl('profileBody'));
+  })();
+  function shSyncMarker(){
+    const offline = navigator.onLine === false;
+    const dirty = ['english', 'arabic'].some(l => syIsDirty(l));
+    if(!dirty) shWaitSince = 0; else if(!shWaitSince) shWaitSince = Date.now();
+    const waiting = !offline && dirty && Date.now() - shWaitSince >= SY_WAIT_SHOW_MS;
+    const dot = shEl('syncDot'), note = shEl('syncNote');
+    dot.hidden = note.hidden = !(offline || waiting);
+    note.textContent = offline
+      ? 'Offline \u2014 your changes are saved on this phone and upload when you\u2019re back online.'
+      : 'Changes not uploaded yet \u2014 they\u2019re saved on this phone and the app keeps trying. Tap for Backups and Sync now.';
+    dot.parentElement.setAttribute('aria-label', 'Profile' + (offline ? ' (offline)' : waiting ? ' (changes not uploaded yet)' : ''));
+  }
+  setInterval(shSyncMarker, 2000);
+  window.addEventListener('online', shSyncMarker);
+  window.addEventListener('offline', shSyncMarker);
+
   function shUpdateEmpty(){
     const mv = shView === 'movies';
     shEl('esSub').textContent = mv ? 'Add movies you want to watch.' : 'Add shows you want to watch.';
@@ -6271,7 +6513,7 @@ const itemsDocRef = doc(db, "tracker", "items");
     const rowDefs = {}, baseIds = [];
     pinned.forEach(({t, c}) => {
       const dup = labelCount[String(c.label ?? '').toLowerCase()] > 1;
-      const title = escapeHtml(c.label) + (dup ? ' <span class="p-count" style="margin-left:0">· ' + (t === 'tv' ? 'Shows' : 'Movies') + '</span>' : '');
+      const title = '<bdi>' + escapeHtml(c.label) + '</bdi>' + (dup ? ' <span class="p-count" style="margin-left:0">· ' + (t === 'tv' ? 'Shows' : 'Movies') + '</span>' : '');
       const id = 'cat:' + t + '|' + c.key;
       rowDefs[id] = () => shRow(title, all.filter(i => i.type === t && i.category === c.key), t === 'tv' ? 'shows' : 'movies', c.key, false, t + '|' + c.key, id);
       baseIds.push(id);
@@ -6310,7 +6552,7 @@ const itemsDocRef = doc(db, "tracker", "items");
     if(shStatsNeeded()) shLoadStatsOnce(); else shStatsDone[activeLibrary] = true;
     host.querySelectorAll('.mini').forEach(el => {
       const it = all.find(x => x.id === el.dataset.id);
-      if(it) applyStatusBar(el, it);
+      if(it){ applyStatusBar(el, it); applyProgress(el, it); }
     });
   }
   shEl('profileBody').addEventListener('click', e => {
@@ -6522,13 +6764,60 @@ const itemsDocRef = doc(db, "tracker", "items");
     const d = new Date(dateStr + 'T00:00:00');
     return Math.round((d - t) / 86400000);
   }
+  // ---- "New episodes": shows you've started that have aired episodes you haven't ticked ----
+  // The next episode is the first aired one not ticked (counted the same way as the title page). The tick button is offered
+  // only when it is sure that episode has aired: the season's episode list is loaded, the show has ended, or TMDB told us
+  // the next episode to air. Otherwise the row just opens the title page.
+  function upNextEpisode(item){
+    for(const s of realSeasons(item).slice().sort((a, b) => a.season_number - b.season_number)){
+      const n = s.season_number, set = epGet(item, n);
+      const cached = dtSeasonCache[activeLibrary + '|' + item.tmdbId + '|' + n];
+      if(cached){
+        const e = cached.eps.find(x => x.aired && !set.has(x.n));
+        if(e) return {s: n, e: e.n, name: e.name, sure: true};
+        continue;
+      }
+      const aired = epAired(n, s.episode_count || 0, epLim(item));
+      for(let e = 1; e <= aired; e++) if(!set.has(e)) return {s: n, e, name: '', sure: item.showStatus === 'ended' || !!item.nextEp};
+    }
+    return null;
+  }
+  function upNewShows(){
+    return state.items.filter(i => {
+      if(i.type !== 'tv' || i.category === 'stopped') return false;
+      const p = showProgress(i);
+      return p && p.ticked > 0 && p.aired > p.ticked;
+    }).map(i => ({i, p: showProgress(i), nx: upNextEpisode(i)})).filter(x => x.nx)
+      .sort((a, b) => (b.i.category === 'up_to_date') - (a.i.category === 'up_to_date') || (a.p.aired - a.p.ticked) - (b.p.aired - b.p.ticked));
+  }
+  function upTickNext(id){
+    const item = state.items.find(i => i.id === id); if(!item) return;
+    const nx = upNextEpisode(item); if(!nx || !nx.sure) return;
+    const set = epGet(item, nx.s); set.add(nx.e); epPut(item, nx.s, set);     // the same steps as the title page's tick button
+    persist();
+    document.querySelectorAll('.poster-card[data-id="' + id + '"]').forEach(c => applyProgress(c, item));
+    renderStats();
+    showToast('Marked S' + String(nx.s).padStart(2, '0') + 'E' + String(nx.e).padStart(2, '0') + ' of \u201c' + item.title + '\u201d as watched');
+  }
   function renderUpcoming(){
     const host = shEl('viewUpcoming');
+    const fresh = upNewShows();
+    let top = '';
+    if(fresh.length){
+      top = '<div class="up-group-h">New episodes</div>' + fresh.map(({i, p, nx}) => {
+        const code = 'S' + String(nx.s).padStart(2, '0') + 'E' + String(nx.e).padStart(2, '0');
+        const img = i.posterPath ? '<img src="' + IMG_BASE + htmlSafe(i.posterPath) + '" alt="" loading="lazy">' : '<div class="nop"></div>';
+        const left = p.aired - p.ticked;
+        return '<div class="up-row up-new" data-id="' + htmlSafe(i.id) + '">' + img + '<div class="up-meta"><div class="t" dir="auto">' + escapeHtml(i.title) + '</div><div class="e">Next: ' + code +
+          (nx.name ? ' · <span dir="auto">' + escapeHtml(nx.name) + '</span>' : '') + '</div><div class="up-left">' + left + ' episode' + (left === 1 ? '' : 's') + ' to watch</div></div>' +
+          (nx.sure ? '<button type="button" class="ep-check up-tick" data-tick="' + htmlSafe(i.id) + '" aria-label="' + htmlSafe('Mark ' + code + ' of ' + i.title + ' as watched') + '" aria-pressed="false">' + DT_ICON.check + '</button>' : '') + '</div>';
+      }).join('');
+    }
     const rows = state.items
       .filter(i => i.type === 'tv' && i.category !== 'stopped' && i.nextEp && i.nextEp.date && shDayDiff(i.nextEp.date) >= 0)
       .sort((a, b) => a.nextEp.date.localeCompare(b.nextEp.date));
     if(!rows.length){
-      host.innerHTML = '<div class="up-empty"><b>' + (statusBackfillRunning ? 'Checking your shows…' : 'Nothing upcoming') + '</b>Episodes of shows that are still airing will appear here.</div>';
+      host.innerHTML = top + '<div class="up-empty"><b>' + (statusBackfillRunning ? 'Checking your shows…' : 'Nothing upcoming') + '</b>Episodes of shows that are still airing will appear here.</div>';
       return;
     }
     const groupOf = n => n === 0 ? 'Today' : n === 1 ? 'Tomorrow' : n <= 7 ? 'This week' : n <= 14 ? 'Next week' : 'Later';
@@ -6542,9 +6831,10 @@ const itemsDocRef = doc(db, "tracker", "items");
       const img = i.posterPath ? '<img src="' + IMG_BASE + i.posterPath + '" alt="" loading="lazy">' : '<div class="nop"></div>';
       html += '<div class="up-row" data-id="' + i.id + '">' + img + '<div class="up-meta"><div class="t" dir="auto">' + escapeHtml(i.title) + '</div><div class="e">' + ep + '</div></div><div class="up-date">' + ds + '<br><span class="chip">' + (n === 0 ? 'today' : n === 1 ? 'tomorrow' : 'in ' + n + ' days') + '</span></div></div>';
     });
-    host.innerHTML = html;
+    host.innerHTML = top + html;
   }
   shEl('viewUpcoming').addEventListener('click', e => {
+    const t = e.target.closest('[data-tick]'); if(t){ upTickNext(t.dataset.tick); return; }
     const r = e.target.closest('.up-row'); if(r) openDetail(r.dataset.id);
   });
 
@@ -6556,7 +6846,8 @@ const itemsDocRef = doc(db, "tracker", "items");
   function shOpenSheet(html){ shEl('shSheetBody').innerHTML = html; shSheet.classList.add('open'); }
   function shCloseSheet(){ shSheet.classList.remove('open'); }
   shSheet.addEventListener('click', e => { if(e.target === shSheet) shCloseSheet(); });
-  document.addEventListener('keydown', e => { if(e.key === 'Escape') shCloseSheet(); });
+  // Esc closes whatever popup is open (the bottom sheet, the title page, Stats, Surprise Me, the editors)
+  document.addEventListener('keydown', e => { if(e.key === 'Escape'){ if(shSheet.classList.contains('open')) shCloseSheet(); else if(shOverlayOpen()) shCloseOverlays(); } });
 
   // ---------- Profile: choose which of your categories show as poster rows ----------
   function openPicker(){
@@ -6564,7 +6855,7 @@ const itemsDocRef = doc(db, "tracker", "items");
       const cats = state.categories[t] || [];
       return '<div class="sh-lbl">' + lbl + '</div><div class="sh-chips">' + cats.map(c => {
         const n = state.items.filter(i => i.type === t && i.category === c.key).length;
-        return '<button type="button" class="sh-chip' + (c.pinned ? ' on' : '') + '" data-pin="' + t + '|' + c.key + '">' + (c.pinned ? '&#10003; ' : '') + escapeHtml(c.label) + ' <span style="opacity:.55">' + n + '</span></button>';
+        return '<button type="button" class="sh-chip' + (c.pinned ? ' on' : '') + '" data-pin="' + t + '|' + c.key + '">' + (c.pinned ? '&#10003; ' : '') + '<bdi>' + escapeHtml(c.label) + '</bdi> <span style="opacity:.55">' + n + '</span></button>';
       }).join('') + '</div>';
     };
     shOpenSheet('<div class="sh-title">Add a category</div><div class="sh-meta">Pick any category you already have and it shows on your Profile as a row of posters, above the defaults. Tap again to remove it.</div>' +
@@ -6716,7 +7007,7 @@ const itemsDocRef = doc(db, "tracker", "items");
     const rating = r.vote_average ? ' · ★ ' + r.vote_average.toFixed(1) : '';
     shOpenSheet('<div class="sh-top">' + poster + '<div><div class="sh-title">' + escapeHtml(exTitle(r)) + '</div><div class="sh-meta">' + (type === 'tv' ? 'TV show' : 'Movie') + ' · ' + exYear(r) + rating + '</div><div class="sh-over">' + escapeHtml(r.overview || 'No description available.') + '</div></div></div>' +
       (inLib ? '<div class="sh-note">Already in your lists &mdash; ' + escapeHtml(lbl) + '</div>'
-             : '<div class="sh-lbl">Add to</div><div class="sh-chips">' + cats.map(c => '<button type="button" class="sh-chip" data-cat="' + c.key + '">' + escapeHtml(c.label) + '</button>').join('') + '</div>'));
+             : '<div class="sh-lbl">Add to</div><div class="sh-chips">' + cats.map(c => '<button type="button" class="sh-chip" data-cat="' + c.key + '"><bdi>' + escapeHtml(c.label) + '</bdi></button>').join('') + '</div>'));
   }
   function exAdd(catKey){
     if(!exCurrent) return;

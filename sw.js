@@ -1,5 +1,5 @@
 // The Archive — service worker. Bump CACHE_VERSION to force a fresh app shell.
-const CACHE_VERSION = 'archive-v25';
+const CACHE_VERSION = 'archive-v26';
 const SHELL = ['./', './index.html', './manifest.webmanifest', './icons/icon-192.png', './icons/icon-512.png', './icons/apple-touch-icon.png',
   // the app can't start without these two, so they are saved at install too (not only when first used)
   'https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js', 'https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js'];
