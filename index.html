@@ -1607,7 +1607,7 @@
 
 <script type="module">
 import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js";
-import { getFirestore, doc, getDoc, setDoc, runTransaction } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js";
+import { getFirestore, doc, getDoc, setDoc, runTransaction, collection, query, where, getDocs } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js";
 
 const firebaseConfig = {
   apiKey: "AIzaSyCPfUxK3YcGD8orPtG2ji7AOD7bfclzq1s",
@@ -1938,13 +1938,476 @@ const itemsDocRef = doc(db, "tracker", "items");
   const syBaseAt = {english: 0, arabic: 0};      // when this session last wrote each base
   function syWriteBase(lib, data){ try{ localStorage.setItem(`${STORAGE_KEY}-base-${lib}`, JSON.stringify(data)); syBaseAt[lib] = Date.now(); return true; }catch(e){ syMemBase[lib] = JSON.stringify(data); syBaseAt[lib] = Date.now(); return false; } }
 
-  // one cloud read shared by everything that needs it at startup
+  // one cloud read shared by everything that needs it at startup: which layout is in use, and (old layout) the whole
+  // document or (new layout) the layout state; see syReadView
   function getCloudSnap(fresh){
     if(!syCloudP || fresh){
       syCloudAskedAt = Date.now();
-      syCloudP = syWithTimeout(getDoc(itemsDocRef), 12000).catch(e => { syCloudP = null; throw e; });
+      syCloudP = syReadView().catch(e => { syCloudP = null; throw e; });       // each read has its own time limit
     }
     return syCloudP;
+  }
+
+  // ======================================================================
+  //  The new cloud layout: one document per title, so the library has no practical size limit.
+  //   archive/state            which layout is in use ('ready' = this one), library names, the start-screen setting
+  //   libraries/{lib}          the titles in order (this list alone decides which titles exist), categories, the
+  //                            upload counter (rev: up by exactly one at every upload) and the upload marks
+  //   libraries/{lib}/titles/{id}   one title, and the counter it was written at
+  //  The old document (tracker/items) is kept as it was when the cloud moved, as a way back.
+  // ======================================================================
+  const SY_NEW = 2;                                 // the dataFormat of the new layout
+  let SY_STEP = 400;                                // titles one upload writes at most (a commit allows 500 writes)
+  let SY_PART_BYTES = 8 * 1024 * 1024;              // and their size at most (a commit allows 10 MiB)
+  const SY_LEASE = 2 * 60 * 1000;                   // a move started by a device stays its own this long without news
+  const SY_TITLE_MAX = 500 * 1024;                  // a title bigger than this is not uploaded (a document holds 1 MiB; far from it)
+  const stateDocRef = doc(db, "archive", "state");
+  const headRef = lib => doc(db, "libraries", lib);
+  // titles keep their id as the document's name (ids are letters and digits); anything else is encoded (also a name
+  // starting with __, which Firestore keeps for itself)
+  const titleDocId = id => /^(?!__)[A-Za-z0-9_-]{1,200}$/.test(id) ? id : 'e~' + encodeURIComponent(id).replace(/\./g, '%2E');
+  const titleRef = (lib, id) => doc(db, "libraries", lib, "titles", titleDocId(id));
+  const syErr = (code, msg) => Object.assign(new Error(msg), {code});
+  let syLayout = (() => { try{ const v = JSON.parse(localStorage.getItem(`${STORAGE_KEY}-layout`) || 'null'); if(v && v.layout) return v; }catch(e){} return {layout: 'old', layoutId: null}; })();
+  function syNoteLayout(root){
+    const next = root && root.state === 'ready' ? {layout: 'new', layoutId: root.layoutId || null} : {layout: 'old', layoutId: null};
+    if(next.layout === syLayout.layout && next.layoutId === syLayout.layoutId) return;
+    syLayout = next;
+    try{ localStorage.setItem(`${STORAGE_KEY}-layout`, JSON.stringify(next)); }catch(e){}
+  }
+  // which layout is in use, with (old layout) the whole document or (new layout) the layout state.
+  // Before the new security rules are published the layout state can't be read: that is the old layout.
+  // Each read has its own time limit, so a slow connection doesn't get less time than before for the old document.
+  async function syReadView(){
+    for(let i = 0; i < 2; i++){
+      let root = null;
+      try{ const rs = await syWithTimeout(getDoc(stateDocRef), 12000); root = rs.exists() ? rs.data() : null; }
+      catch(e){ if(!e || e.code !== 'permission-denied') throw e; }
+      syNoteLayout(root);
+      if(root && root.state === 'ready') return {layout: 'new', data: root};
+      const s = await syWithTimeout(getDoc(itemsDocRef), 12000), data = s.exists() ? s.data() : null;
+      if(data && data.dataFormat === SY_NEW) continue;     // moved just now, between the two reads: look again
+      return {layout: 'old', data};
+    }
+    // still marked as moved, but the new layout isn't in use (or can't be read: rules changed back): this is not a newer
+    // version of the app, so nothing is merged, uploaded or wiped, and the next check simply tries again
+    throw syErr('half-moved', 'the cloud is marked as moved but the new layout is not in use');
+  }
+
+  // ---- this device's copy of the new layout, so a check downloads only the titles that changed ----
+  // It only saves downloads: an upload reads again, inside its own step, every title it depends on, and a check reads
+  // again every title that differs from this device's, so a wrong copy can make a sync slower but never wrong. Missing
+  // or damaged (storage blocked or cleared, private browsing): the whole library is read again.
+  const syMirrorMem = {};
+  function syMirrorDb(){
+    return new Promise((res, rej) => {
+      try{ const r = indexedDB.open('archive-cloud', 1); r.onupgradeneeded = () => r.result.createObjectStore('mirror', {keyPath: 'lib'}); r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); }
+      catch(e){ rej(e); }
+    });
+  }
+  async function syMirrorGet(lib){
+    try{
+      if(syMirrorMem[lib]) return JSON.parse(syMirrorMem[lib]);
+      const idb = await syMirrorDb();
+      const rec = await new Promise(res => { const q = idb.transaction('mirror').objectStore('mirror').get(lib); q.onsuccess = () => res(q.result); q.onerror = () => res(null); });
+      idb.close();
+      if(!rec || typeof rec.json !== 'string' || rec.sum !== syFp(rec.json)) return null;
+      syMirrorMem[lib] = rec.json;
+      return JSON.parse(rec.json);
+    }catch(e){ return null; }
+  }
+  async function syMirrorPut(lib, m){
+    const ok = !!m && typeof m === 'object', json = ok ? JSON.stringify(m) : '';
+    syMirrorMem[lib] = ok ? json : null;
+    try{
+      const idb = await syMirrorDb();
+      await new Promise(res => { const tx = idb.transaction('mirror', 'readwrite'); tx.objectStore('mirror').put(ok ? {lib, json, sum: syFp(json)} : {lib, json: String(m), sum: ''}); tx.oncomplete = tx.onerror = tx.onabort = () => res(); });
+      idb.close();
+    }catch(e){}
+  }
+  // Bring the copy up to date with the list just read (head): only titles written since its counter are downloaded.
+  // st: this device's library (or null): its titles that differ from the copy are read again from the cloud.
+  // A title the list names but that can't be found is never taken as deleted: the sync stops instead.
+  async function syMirrorFresh(lib, head, st){
+    let m = await syMirrorGet(lib);
+    if(!m || !m.titles || m.layoutId !== syLayout.layoutId || !(m.rev <= head.rev)) m = null;
+    const fresh = new Set();
+    const take = docs => docs.forEach(s => {
+      const x = s.data();
+      if(!x || !x.d || typeof x.d.id !== 'string' || typeof x.rev !== 'number') return;
+      const cur = m.titles[x.d.id];
+      if(!cur || cur.rev <= x.rev){ m.titles[x.d.id] = {rev: x.rev, d: x.d}; fresh.add(x.d.id); }
+    });
+    const all = async () => { m.titles = {}; take((await syWithTimeout(getDocs(query(collection(db, "libraries", lib, "titles"))), 30000)).docs); };
+    if(!m){ m = {layoutId: syLayout.layoutId, rev: 0, titles: {}}; await all(); }
+    else if(m.rev !== head.rev) take((await syWithTimeout(getDocs(query(collection(db, "libraries", lib, "titles"), where('rev', '>', m.rev))), 20000)).docs);
+    const mine = st ? new Map(st.items.map(i => [i.id, i])) : null;
+    const again = head.ids.filter(id => !m.titles[id] || (mine && !fresh.has(id) && mine.has(id) && syStable(mine.get(id)) !== syStable(m.titles[id].d)));
+    if(again.length > 40) await all();
+    else if(again.length) take((await syWithTimeout(Promise.all(again.map(id => getDoc(titleRef(lib, id)))), 15000)).filter(s => s.exists()));   // all at once
+    const missing = head.ids.filter(id => !m.titles[id]);
+    if(missing.length) throw syErr('missing-title', 'a title listed in the cloud could not be read (' + missing.slice(0, 3).join(', ') + ')');
+    m.rev = head.rev; m.ids = head.ids.slice(); m.categories = head.categories || null; m.filterOrder = head.filterOrder || null; m.layoutId = syLayout.layoutId;
+    // an answer that arrives late is not saved over a newer copy (one an upload saved meanwhile)
+    const kept = await syMirrorGet(lib);
+    if(!(kept && kept.layoutId === m.layoutId && kept.rev > m.rev)) syMirrorPut(lib, m);
+    return m;
+  }
+  // the library in the shape the merge works with (a private copy: nothing in it is shared with the copy above)
+  const syMirrorShape = m => JSON.parse(JSON.stringify(syCloudShape({items: m.ids.map(id => m.titles[id].d), categories: m.categories, filterOrder: m.filterOrder})));
+  // the library as the new layout holds it now: {data: its marks and format (as syResolve reads them), cloudLib}
+  async function syLibView(lib, st){
+    const hs = await syWithTimeout(getDoc(headRef(lib)), 12000);
+    if(!hs.exists()) return {data: {syncMarks: {[lib]: []}}, cloudLib: null, head: null};
+    const head = hs.data();
+    if(head.dataFormat > SY_NEW) throw syNewerApp();
+    const m = await syMirrorFresh(lib, head, st);
+    return {data: {syncMarks: {[lib]: head.syncMarks || []}, dataFormat: head.dataFormat}, cloudLib: syMirrorShape(m), head};
+  }
+  const syTooBig = i => { const s = JSON.stringify(i); return s.length > SY_TITLE_MAX / 3 && new TextEncoder().encode(s).length > SY_TITLE_MAX; };
+
+  // The upload for the new layout: read, merge and write as ONE atomic step, exactly as sySync does for the old one.
+  // The list is read inside the step and every upload moves its counter up by one, so two uploads can never mix.
+  // A very big change (more titles than SY_STEP) goes up in several steps, each one a whole library on its own: changed
+  // and new titles first, deletions and the new order with the last step. Until the last step lands the change stays
+  // "waiting to upload", so if the app dies in between, the next sync simply sends the rest.
+  async function sySyncNew(library){
+    const st = libraries[library] || (library === activeLibrary ? state : null);
+    if(!st) return;
+    syBusy[library] = true;
+    const seq = dirtySeq[library];
+    let saved = null, pulled = false, cloudSeen = null, cloudSeenAt = 0, last = true, wrote = null;
+    const marks = [];
+    // set once this upload has been given up (its time ran out): a step still running in the background then stops
+    // before it merges or writes anything
+    let gaveUp = false;
+    const quit = () => { if(gaveUp) throw syErr('gave-up', 'this upload was given up'); };
+    try{
+      for(let attempt = 0; ; attempt++){
+        const hs = await syWithTimeout(getDoc(headRef(library)), 12000);
+        const head0 = hs.exists() ? hs.data() : null;
+        if(head0 && head0.dataFormat > SY_NEW) throw syNewerApp();
+        const m = head0 ? await syMirrorFresh(library, head0, st) : null;
+        // titles the step will read again (those that differ from this device's): the time limit grows with them
+        const mineNow = new Map(st.items.map(i => [i.id, syStable(i)]));
+        const nRead = m ? m.ids.filter(id => mineNow.get(id) !== syStable(m.titles[id].d)).length : 0;
+        const txP = runTransaction(db, async tx => {
+          quit();
+          const readAt = Date.now();
+          const rs = await tx.get(stateDocRef), root = rs.exists() ? rs.data() : null;
+          if(!root || root.state !== 'ready' || (root.layoutId || null) !== syLayout.layoutId) throw syErr('moved', 'the cloud layout has changed');
+          const hsnap = await tx.get(headRef(library)), head = hsnap.exists() ? hsnap.data() : null;
+          if(head && head.dataFormat > SY_NEW) throw syNewerApp();
+          if((head ? head.rev : 0) !== (m ? m.rev : 0)) throw syErr('stale', 'the cloud changed meanwhile');
+          const b0 = syBaseAt[library];
+          syResolve(library, {syncMarks: {[library]: (head && head.syncMarks) || []}}, readAt);
+          // syResolve may have just recorded an earlier upload as agreed, which sets the base clock to now, later than readAt;
+          // the cloud copy read in this step is newer than that upload, so it still counts as the newest (only a base
+          // recorded by something else meanwhile is newer)
+          const seenAt = syBaseAt[library] !== b0 && b0 <= readAt ? syBaseAt[library] : readAt;
+          const b1 = syBaseAt[library];
+          let cloudShaped = null;
+          if(head){
+            cloudShaped = syMirrorShape(m);
+            // every title whose cloud copy the merge depends on (it differs from this device's) is read in this step,
+            // all at once
+            const mine = new Map(st.items.map(i => [i.id, syStable(i)]));
+            const again = [];
+            cloudShaped.items.forEach((it, k) => { if(mine.get(it.id) !== syStable(it)) again.push(k); });
+            const snaps = await Promise.all(again.map(k => tx.get(titleRef(library, cloudShaped.items[k].id))));
+            quit();
+            // a cloud check recorded a newer agreed state while this step was reading: the copy read here may be older
+            // than it, and merging it could undo a change that check pulled in (another phone's tick). Start again.
+            if(b0 > readAt || syBaseAt[library] !== b1) throw syErr('stale', 'the agreed state changed while reading');
+            again.forEach((k, j) => {
+              const id = cloudShaped.items[k].id, x = snaps[j].exists() ? snaps[j].data() : null;
+              if(!x || !x.d) throw syErr('missing-title', 'a title listed in the cloud could not be read (' + id + ')');
+              cloudShaped.items[k] = JSON.parse(JSON.stringify(x.d));
+              m.titles[id] = {rev: x.rev, d: JSON.parse(JSON.stringify(x.d))};
+            });
+            cloudSeen = JSON.stringify(cloudShaped); cloudSeenAt = seenAt;
+            const local = {items: st.items, categories: st.categories, filterOrder: st.filterOrder};
+            const merged = syMerge(syReadBase(library), local, cloudShaped);
+            if(syStable(merged) !== syStable(local)){
+              bkMaybe(library, 'before a sync', 20 * 60 * 1000);      // copies the data immediately, before it changes
+              syApply(st, merged);
+              try{ localStorage.setItem(`${STORAGE_KEY}-${library}`, JSON.stringify({items: st.items, categories: st.categories, filterOrder: st.filterOrder})); }catch(e){}
+              pulled = true;
+              // the cloud copy merged in is the last agreed state from now on, even if this upload never lands (time
+              // runs out, the app is killed): a change pulled from it is then never taken for a change made here
+              if(syBaseAt[library] <= seenAt){ try{ syCommitBase(library, JSON.parse(cloudSeen)); }catch(e2){} }
+            }
+          }
+          const full = JSON.parse(JSON.stringify({items: st.items, categories: st.categories, filterOrder: st.filterOrder}));
+          const cloudOf = new Map(cloudShaped ? cloudShaped.items.map(i => [i.id, syStable(i)]) : []);
+          const changed = full.items.filter(i => cloudOf.get(i.id) !== syStable(i));
+          // one step holds at most SY_STEP titles and SY_PART_BYTES of them (and always at least one)
+          let take = 0, bytes = 0;
+          while(take < changed.length && take < SY_STEP){
+            const b = JSON.stringify(changed[take]).length * 2;     // at most 2 bytes a character, near enough for a limit
+            if(take && bytes + b > SY_PART_BYTES) break;
+            bytes += b; take++;
+          }
+          let sent = full;
+          last = take === changed.length;
+          if(!last){
+            // too much for one step: this one sends the first of them, on top of the cloud's titles as they are, with
+            // this device's categories (so the titles sent can use a new one); deletions and the order come last
+            const now = new Map(changed.slice(0, take).map(i => [i.id, i]));
+            const items = cloudShaped ? cloudShaped.items.map(i => now.get(i.id) || i) : [];
+            now.forEach((i, id) => { if(!cloudOf.has(id)) items.push(i); });
+            sent = {items, categories: full.categories, filterOrder: full.filterOrder};
+          }
+          sent = JSON.parse(JSON.stringify(sent));           // a private copy: nothing in it is shared with the live data
+          const writes = sent.items.filter(i => cloudOf.get(i.id) !== syStable(i));
+          const big = writes.find(syTooBig);
+          if(big) throw syErr('too-big', 'a title is too large for the cloud (' + String(big.title || big.id).slice(0, 60) + ')');
+          quit();
+          // note what is sent, with its mark, in case it lands but the reply never comes back (as in sySync)
+          const mark = Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+          marks.push(mark); syOpen.add(mark);
+          let onDevice = true;
+          try{ localStorage.setItem(`${STORAGE_KEY}-${library}`, JSON.stringify(full)); }catch(e2){ onDevice = false; }
+          const prev = (head && head.syncMarks) || [];
+          if(onDevice){
+            const notes = syReadNotes(library);
+            notes.push({mark, t: Date.now(), p: prev.length ? prev[prev.length - 1] : null, sent});
+            syWriteNotes(library, notes.slice(-20));
+          }
+          const rev = (head ? head.rev : 0) + 1;
+          writes.forEach(i => tx.set(titleRef(library, i.id), {rev, d: i}));
+          tx.set(headRef(library), {rev, ids: sent.items.map(i => i.id), categories: sent.categories || null, filterOrder: sent.filterOrder || null,
+            syncMarks: prev.concat(mark).slice(-SY_MARKS), dataFormat: SY_NEW, t: Date.now()});
+          saved = sent;
+          wrote = {m, rev, writes, sent};
+        });
+        txP.then(() => {}, () => {}).then(() => marks.forEach(x => syOpen.delete(x)));
+        try{ await syWithTimeout(txP, 20000 + 25 * nRead); break; }
+        catch(e){ if(e && e.code === 'stale' && attempt < 4) continue; throw e; }
+      }
+      // this device's copy of the cloud: exactly what was just written
+      if(wrote){
+        const m = wrote.m || {layoutId: syLayout.layoutId, titles: {}};
+        wrote.writes.forEach(i => { m.titles[i.id] = {rev: wrote.rev, d: JSON.parse(JSON.stringify(i))}; });
+        Object.assign(m, {rev: wrote.rev, ids: wrote.sent.items.map(i => i.id), categories: wrote.sent.categories || null, filterOrder: wrote.sent.filterOrder || null, layoutId: syLayout.layoutId});
+        syMirrorPut(library, m);
+      }
+      if(pulled) syAfterMerge(library);
+      syCommitBase(library, saved, []);            // confirmed: no earlier upload can land after this one any more
+      if(last && seq === dirtySeq[library]) syClearDirty(library);
+      syBackOnline();
+      if(!last) syAgain[library] = true;           // more to send: the next step right away
+    }catch(e){
+      gaveUp = true;
+      if(pulled) syAfterMerge(library);
+      // as in sySync: the cloud copy merged in is the last agreed state now (unless a newer one was recorded meanwhile)
+      if(cloudSeen && syBaseAt[library] <= cloudSeenAt){ try{ syCommitBase(library, JSON.parse(cloudSeen)); }catch(e2){} }
+      if(e && e.code === 'moved'){ syMoved(library); return; }    // as in sySync
+      syProblem(library, e);
+    }finally{
+      syBusy[library] = false;   // (new layout)
+      if(syAgain[library]){ syAgain[library] = false; sySync(library); }
+    }
+  }
+  // the cloud moved to the other layout while an upload was on its way: look again, then upload there.
+  // At most 3 of these quick tries a minute: a cloud that keeps flipping between layouts (or is stuck half-moved) is
+  // then tried again at the normal pace, every 20 s, and the change stays waiting on this device meanwhile.
+  const syMovedAt = {english: [], arabic: []};
+  function syMoved(library){
+    const now = Date.now(), recent = syMovedAt[library] = (syMovedAt[library] || []).filter(x => now - x < 60000);
+    if(recent.length >= 3){ syProblem(library); return; }
+    recent.push(now);
+    getCloudSnap(true).then(v => {
+      if(v.layout === 'new' || !(v.data && v.data.dataFormat > SY_FORMAT)) setTimeout(() => sySync(library), 0);
+      else syProblem(library, syNewerApp());
+    }, () => syProblem(library));
+  }
+
+  function syDeviceId(){
+    try{
+      let v = localStorage.getItem(`${STORAGE_KEY}-device`);
+      if(!v){ v = Date.now().toString(36) + Math.random().toString(36).slice(2, 8); localStorage.setItem(`${STORAGE_KEY}-device`, v); }
+      return v;
+    }catch(e){ return syDeviceId.v = syDeviceId.v || Math.random().toString(36).slice(2, 10); }
+  }
+  const syLibsOf = old => ({english: old ? storedLibrary(old, 'english') : null, arabic: old ? storedLibrary(old, 'arabic') : null});
+  const syOldFp = old => { const L = syLibsOf(old), pick = x => x ? {items: x.items, categories: x.categories, filterOrder: x.filterOrder} : null; return syFp(syStable([pick(L.english), pick(L.arabic)])); };
+  // wait for everything this device has waiting to go up; false if some of it could not
+  async function syUploadWaiting(){
+    syLoadWaiting();
+    const open = l => libraries[l] || l === activeLibrary;
+    ['english', 'arabic'].forEach(l => { if(syIsDirty(l) && open(l)) sySync(l); });
+    for(let i = 0; i < 150 && ['english', 'arabic'].some(l => syBusy[l] || (syIsDirty(l) && open(l))); i++) await new Promise(r => setTimeout(r, 200));
+    return !['english', 'arabic'].some(l => syIsDirty(l));
+  }
+
+  // Move the cloud to the new layout (a button on the Backups screen, never automatic). What this device has waiting
+  // goes up first, and both libraries are backed up on this device. Then: claim the move (one device at a time; a
+  // claim runs out after SY_LEASE without news), copy the titles, and switch in one last step that also tells older
+  // copies of the app to stop uploading. Until that last step nothing changes for any device. If the old document
+  // changes meanwhile (another device uploads), the titles that changed are copied again before switching.
+  async function syMoveToNew(){
+    try{ await getCloudSnap(true); }catch(e){ return {ok: false, reason: 'offline'}; }
+    if(syLayout.layout === 'new') return {ok: true, already: true};
+    if(!await syUploadWaiting()) return {ok: false, reason: 'waiting'};
+    for(const l of ['english', 'arabic']) await bkSave(l, 'before moving the cloud');
+    const me = syDeviceId();
+    let claim = null, claimed = false;
+    // each step's time limit is later than the one before (even within one millisecond, or if the clock goes back)
+    let lastUntil = 0;
+    const lease = () => (lastUntil = Math.max(Date.now() + SY_LEASE, lastUntil + 1));
+    // refused before the move was claimed: the new rules are not published; after: the cloud refused a step of it
+    const fail = e => ({ok: false, reason: e && e.code === 'permission-denied' ? (claimed ? 'refused' : 'rules') : e && ['busy', 'lost', 'empty', 'bad-title'].includes(e.code) ? (e.code === 'lost' ? 'busy' : e.code) : 'offline'});
+    try{
+      await syWithTimeout(runTransaction(db, async tx => {
+        const rs = await tx.get(stateDocRef), root = rs.exists() ? rs.data() : null;
+        if(root && root.state === 'ready') throw syErr('already', 'already moved');
+        const mg = root && root.migration;
+        if(root && root.state === 'migrating' && mg && mg.until > Date.now() && mg.owner !== me) throw syErr('busy', 'another device is moving the cloud');
+        claim = me + '.' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+        tx.set(stateDocRef, {state: 'migrating', migration: {owner: me, claim, until: lease()}}, {merge: true});
+      }), 30000);
+      claimed = true;
+    }catch(e){
+      if(e && e.code === 'already'){ await getCloudSnap(true).catch(() => {}); return {ok: true, already: true}; }
+      return fail(e);
+    }
+    const mine = async tx => {
+      const rs = await tx.get(stateDocRef), root = rs.exists() ? rs.data() : null;
+      if(!root || root.state !== 'migrating' || !root.migration || root.migration.claim !== claim) throw syErr('lost', 'another device took over the move');
+    };
+    const written = {english: new Map(), arabic: new Map()};
+    try{
+      for(let round = 0; ; round++){
+        if(round === 8) return {ok: false, reason: 'busy'};
+        const os = await syWithTimeout(getDoc(itemsDocRef), 20000), old = os.exists() ? os.data() : {};
+        const src = syOldFp(old), L = syLibsOf(old), rev0 = {};
+        for(const lib of ['english', 'arabic']){
+          const items = L[lib] && Array.isArray(L[lib].items) ? L[lib].items : [];
+          if(items.some(i => !i || typeof i.id !== 'string' || !i.id)) throw syErr('bad-title', 'a title without an id');
+          const hs = await syWithTimeout(getDoc(headRef(lib)), 12000);
+          if(hs.exists() && !items.length) throw syErr('empty', 'the ' + lib + ' library is empty');
+          rev0[lib] = ((hs.exists() && hs.data().rev) || 0) + 1;      // the counter only ever goes up, even across moves
+          const todo = items.filter(i => written[lib].get(i.id) !== rev0[lib] + '@' + syStable(i));
+          for(let k = 0; k < todo.length; ){
+            // one step copies at most SY_STEP titles and SY_PART_BYTES of them (and always at least one), as uploads do
+            let take = 0, bytes = 0;
+            while(k + take < todo.length && take < SY_STEP){
+              const b = JSON.stringify(todo[k + take]).length * 2;
+              if(take && bytes + b > SY_PART_BYTES) break;
+              bytes += b; take++;
+            }
+            const part = todo.slice(k, k + take);
+            k += take;
+            // a step whose reply is lost (it may have landed) is sent again, with a later time limit
+            for(let attempt = 0; ; attempt++){
+              try{
+                await syWithTimeout(runTransaction(db, async tx => {
+                  await mine(tx);
+                  tx.set(stateDocRef, {migration: {owner: me, claim, until: lease()}}, {merge: true});
+                  part.forEach(i => tx.set(titleRef(lib, i.id), {rev: rev0[lib], d: i}));
+                }), 30000);
+                break;
+              }catch(e){ if(attempt === 2 || (e && ['permission-denied', 'lost'].includes(e.code))) throw e; }
+            }
+            part.forEach(i => written[lib].set(i.id, rev0[lib] + '@' + syStable(i)));
+          }
+        }
+        let again = false;
+        await syWithTimeout(runTransaction(db, async tx => {
+          await mine(tx);
+          const os2 = await tx.get(itemsDocRef), old2 = os2.exists() ? os2.data() : {};
+          if(syOldFp(old2) !== src){ again = true; return; }          // changed meanwhile: copy again what changed
+          const L2 = syLibsOf(old2);
+          for(const lib of ['english', 'arabic']){
+            const items = L2[lib] && Array.isArray(L2[lib].items) ? L2[lib].items : [];
+            if(!items.length) continue;
+            tx.set(headRef(lib), {rev: rev0[lib], ids: items.map(i => i.id), categories: L2[lib].categories || null, filterOrder: L2[lib].filterOrder || null,
+              syncMarks: (old2.syncMarks && old2.syncMarks[lib]) || [], dataFormat: SY_NEW, t: Date.now()});
+          }
+          tx.set(stateDocRef, {state: 'ready', dataFormat: SY_NEW, layoutId: claim, libraryMeta: old2.libraryMeta || null, uiSettings: old2.uiSettings || null,
+            migration: {owner: me, claim, done: Date.now()}});
+          tx.set(itemsDocRef, {dataFormat: SY_NEW}, {merge: true});    // older copies of the app stop uploading there
+        }), 30000);
+        if(!again) break;
+      }
+    }catch(e){ return fail(e); }
+    await getCloudSnap(true).catch(() => {});
+    ['english', 'arabic'].forEach(l => { if(libraries[l] || l === activeLibrary) syReconcile(l, true); });
+    return {ok: true};
+  }
+
+  // Copy the new layout back into the old document (a button on the Backups screen), with every change made since the
+  // move, so an older copy of the app can be used again; phones on this version follow by themselves. Only possible
+  // while both libraries fit in one document.
+  async function syCopyBack(){
+    let view;
+    try{ view = await getCloudSnap(true); }catch(e){ return {ok: false, reason: 'offline'}; }
+    if(view.layout !== 'new') return {ok: false, reason: 'not-moved'};
+    if(!await syUploadWaiting()) return {ok: false, reason: 'waiting'};
+    for(const l of ['english', 'arabic']) await bkSave(l, 'before copying the cloud back');
+    for(let attempt = 0; attempt < 5; attempt++){
+      const v = {};
+      try{ for(const lib of ['english', 'arabic']) v[lib] = await syLibView(lib, null); }
+      catch(e){ return {ok: false, reason: e && e.code === 'missing-title' ? 'missing-title' : 'offline'}; }
+      const out = {dataFormat: SY_FORMAT, syncMarks: {}};
+      if(v.english.cloudLib) Object.assign(out, {items: v.english.cloudLib.items, categories: v.english.cloudLib.categories, filterOrder: v.english.cloudLib.filterOrder});
+      if(v.arabic.cloudLib) out.arabicArchive = {items: v.arabic.cloudLib.items, categories: v.arabic.cloudLib.categories, filterOrder: v.arabic.cloudLib.filterOrder};
+      ['english', 'arabic'].forEach(l => { if(v[l].head) out.syncMarks[l] = v[l].head.syncMarks || []; });
+      const kb = Math.round(new TextEncoder().encode(JSON.stringify(Object.assign({}, out, {libraryMeta: view.data.libraryMeta, uiSettings: view.data.uiSettings}))).length / 1024);
+      if(kb > 1000) return {ok: false, reason: 'too-big', kb};
+      let stale = false;
+      try{
+        await syWithTimeout(runTransaction(db, async tx => {
+          const rs = await tx.get(stateDocRef), root = rs.exists() ? rs.data() : null;
+          if(!root || root.state !== 'ready') throw syErr('not-moved', 'not in the new layout');
+          // the library names and the start-screen setting as they are now (one saved a moment ago comes along)
+          if(root.libraryMeta) out.libraryMeta = root.libraryMeta;
+          if(root.uiSettings) out.uiSettings = root.uiSettings;
+          for(const lib of ['english', 'arabic']){
+            const h = await tx.get(headRef(lib));
+            if((h.exists() ? h.data().rev : 0) !== (v[lib].head ? v[lib].head.rev : 0)){ stale = true; return; }
+          }
+          tx.set(itemsDocRef, out, {merge: true});
+          tx.set(stateDocRef, {state: 'rolledback'}, {merge: true});
+        }), 30000);
+      }catch(e){ return {ok: false, reason: e && e.code === 'permission-denied' ? 'rules' : e && e.code === 'not-moved' ? 'not-moved' : 'offline'}; }
+      if(stale) continue;                                             // an upload landed meanwhile: copy it too
+      await getCloudSnap(true).catch(() => {});
+      ['english', 'arabic'].forEach(l => { if(libraries[l] || l === activeLibrary) syReconcile(l, true); });
+      return {ok: true, kb};
+    }
+    return {ok: false, reason: 'changing'};
+  }
+  // Library names and the start-screen setting live with the layout in use: in the old document until the cloud has
+  // moved, then in the layout state. They are saved in one small step that checks which one it is, so a setting saved
+  // while the cloud moves can never land in the old document after the move (the move's last step re-reads the old
+  // document, so one that lands just before is copied along). Before the new rules are published: the old document.
+  async function syPutSettings(fields){
+    let noRules = false;
+    try{
+      await runTransaction(db, async tx => {
+        let root = null;
+        try{ const rs = await tx.get(stateDocRef); root = rs.exists() ? rs.data() : null; }
+        catch(e){ if(e && e.code === 'permission-denied') noRules = true; throw e; }
+        syNoteLayout(root);
+        tx.set(root && root.state === 'ready' ? stateDocRef : itemsDocRef, fields, {merge: true});
+      });
+    }catch(e){
+      if(!noRules) throw e;
+      await setDoc(itemsDocRef, fields, {merge: true});
+    }
+  }
+  function syMoveMsg(r){
+    return ({busy: 'Another device is moving the cloud right now \u2014 try again in a few minutes',
+      rules: 'The cloud refused \u2014 publish the new Firestore rules first. Your data was not changed.',
+      refused: 'The cloud refused part of the move \u2014 your data was not changed, and your devices keep using the old layout.',
+      waiting: 'Some changes on this device could not be uploaded yet \u2014 try again when you\u2019re online. Your data was not changed.',
+      empty: 'A library is empty in the cloud \u2014 your data was not changed.', 'bad-title': 'A title in the cloud has no id \u2014 your data was not changed.',
+      'too-big': 'Too big to fit in the old document (' + (r.kb || '?') + ' KB) \u2014 use a backup file instead. Your data was not changed.',
+      'missing-title': 'A title in the cloud could not be read \u2014 your data was not changed.', 'not-moved': 'The cloud is not in the new layout.',
+      changing: 'The cloud kept changing while copying \u2014 try again in a minute. Your data was not changed.'})[r.reason]
+      || 'Could not reach the cloud \u2014 your data was not changed.';
   }
 
   // three-way merge by title: "base" = what both sides last agreed on
@@ -2159,9 +2622,10 @@ const itemsDocRef = doc(db, "tracker", "items");
     if(!notes.length) return;
     const list = (data && data.syncMarks && data.syncMarks[lib]) || [], marks = new Set(list);
     // Did the upload land? Its mark is in the cloud: yes. The cloud's marks are always the latest uploads in order,
-    // so if the mark that was last when it was sent (p) is still there and its own is not: no. Otherwise (p pushed
-    // out by later uploads, or there was none): can't tell.
-    const landedOf = n => marks.has(n.mark) ? 'yes' : (n.p && marks.has(n.p)) ? 'no' : 'unsure';
+    // so if the mark that was last when it was sent (p) is still there and its own is not: no. If the cloud had no
+    // marks when it was sent (no p) and holds fewer than SY_MARKS now, none was ever pushed out, so one that landed
+    // would be there: no. Otherwise (p or its own mark pushed out by later uploads, or the marks replaced): can't tell.
+    const landedOf = n => marks.has(n.mark) ? 'yes' : (n.p ? marks.has(n.p) : list.length < SY_MARKS) ? 'no' : 'unsure';
     const st = notes.map(landedOf);
     let landed = -1;
     st.forEach((x, i) => { if(x === 'yes') landed = i; });
@@ -2223,6 +2687,7 @@ const itemsDocRef = doc(db, "tracker", "items");
 
   async function sySync(library){
     if(syBusy[library]){ syAgain[library] = true; return; }
+    if(syLayout.layout === 'new') return sySyncNew(library);
     const st = libraries[library] || (library === activeLibrary ? state : null);
     if(!st) return;
     syBusy[library] = true;
@@ -2238,19 +2703,30 @@ const itemsDocRef = doc(db, "tracker", "items");
         const readAt = Date.now();
         const snap = await tx.get(itemsDocRef);
         const data = snap.exists() ? snap.data() : null;
-        if(data && data.dataFormat > SY_FORMAT) throw syNewerApp();
+        if(data && data.dataFormat > SY_FORMAT) throw (data.dataFormat === SY_NEW ? syErr('moved', 'the cloud has moved to the new layout') : syNewerApp());
+        const b0 = syBaseAt[library];
         syResolve(library, data, readAt);
+        // syResolve may have just recorded an earlier upload as agreed, which sets the base clock to now, later than readAt;
+        // the cloud copy read in this step is newer than that upload, so it still counts as the newest (only a base
+        // recorded by something else meanwhile is newer)
+        const seenAt = syBaseAt[library] !== b0 && b0 <= readAt ? syBaseAt[library] : readAt;
+        // a cloud check recorded a newer agreed state while this step was reading: the copy read here may be older than
+        // it, and merging it could undo a change that check pulled in (another phone's tick). Start the step again.
+        if(b0 > readAt){ syAgain[library] = true; throw syErr('again', 'the agreed state changed while reading'); }
         const cloudLib = data ? storedLibrary(data, library) : null;
         if(cloudLib && Array.isArray(cloudLib.items)){
           const local = {items: st.items, categories: st.categories, filterOrder: st.filterOrder};
           const cloudShaped = syCloudShape(cloudLib);
-          cloudSeen = JSON.stringify(cloudShaped); cloudSeenAt = readAt;   // the cloud copy this device merges in now
+          cloudSeen = JSON.stringify(cloudShaped); cloudSeenAt = seenAt;   // the cloud copy this device merges in now
           const merged = syMerge(syReadBase(library), local, cloudShaped);
           if(syStable(merged) !== syStable(local)){
             bkMaybe(library, 'before a sync', 20 * 60 * 1000);      // copies the data immediately, before it changes
             syApply(st, merged);
             try{ localStorage.setItem(`${STORAGE_KEY}-${library}`, JSON.stringify({items: st.items, categories: st.categories, filterOrder: st.filterOrder})); }catch(e){}
             pulled = true;
+            // the cloud copy merged in is the last agreed state from now on, even if this upload never lands (the app
+            // is killed, time runs out): a change pulled from it is then never taken for a change made here
+            if(syBaseAt[library] <= seenAt){ try{ syCommitBase(library, JSON.parse(cloudSeen)); }catch(e2){} }
           }
         }
         saved = JSON.parse(JSON.stringify({items: st.items, categories: st.categories, filterOrder: st.filterOrder}));
@@ -2284,6 +2760,9 @@ const itemsDocRef = doc(db, "tracker", "items");
       // (unless a newer one was recorded meanwhile), so a change pulled from it is never later taken for a change
       // made here. The note of the upload stays, in case it did land.
       if(cloudSeen && syBaseAt[library] <= cloudSeenAt){ try{ syCommitBase(library, JSON.parse(cloudSeen)); }catch(e2){} }
+      // the cloud has moved (this run of the step found it so; an earlier run of it may have merged): upload there
+      if(e && e.code === 'moved'){ syMoved(library); return; }
+      if(e && e.code === 'again') return;          // nothing merged or written: the step starts again right away
       syProblem(library, e);
     }finally{
       syBusy[library] = false;
@@ -2299,23 +2778,28 @@ const itemsDocRef = doc(db, "tracker", "items");
 
   // compare this device with the cloud; merge; push whatever the cloud is missing
   async function syReconcile(library, fresh){
-    let snap;
+    let view;
     const asked = getCloudSnap(fresh), askedAt = syCloudAskedAt;
-    try{ snap = await asked; }
+    try{ view = await asked; }
     catch(e){ syProblem(library); return; }
-    const data = snap.exists() ? snap.data() : null;
+    const data = view.data;           // old layout: the whole document; new layout: the layout state (names, setting)
     try{ if(gateCloudResolve) gateCloudResolve(data); }catch(e){}
     syApplyCloudMeta(data);
-    if(data && data.dataFormat > SY_FORMAT){ syProblem(library, syNewerApp()); return; }   // nothing merged or uploaded
-    const cloudLib = data ? storedLibrary(data, library) : null;
+    if(data && data.dataFormat > (view.layout === 'new' ? SY_NEW : SY_FORMAT)){ syProblem(library, syNewerApp()); return; }   // nothing merged or uploaded
     let st = libraries[library];
     for(let i = 0; i < 40 && !st; i++){ await new Promise(r => setTimeout(r, 50)); st = libraries[library]; }
     if(!st) return;
+    // the library as the cloud holds it; in the new layout read from its own documents (only what changed is downloaded)
+    let libData = data, cloudLib = null;
+    if(view.layout === 'new'){
+      try{ const v = await syLibView(library, st); libData = v.data; cloudLib = v.cloudLib; }
+      catch(e){ syProblem(library, e && (e.code === 'newer-app' || e.code === 'missing-title') ? e : undefined); return; }
+    }else cloudLib = data ? storedLibrary(data, library) : null;
     // This device has agreed a newer state with the cloud since this copy was asked for (an upload went through, or
     // was sent and its reply lost): the copy may be out of date, and merging it in could undo a change made since
     // (a re-tick). Sync afresh instead: that reads the cloud, settles any lost upload and merges, in one step.
     if(syBaseAt[library] > askedAt){ sySync(library); return; }
-    syResolve(library, data, askedAt);
+    syResolve(library, libData, askedAt);
     if(!cloudLib || !Array.isArray(cloudLib.items)){ if(syIsDirty(library)) sySync(library); return; }
     const cloud = syCloudShape(cloudLib);
     const snapLocal = () => ({items: st.items, categories: st.categories, filterOrder: st.filterOrder});
@@ -2354,11 +2838,11 @@ const itemsDocRef = doc(db, "tracker", "items");
     }
     // nothing saved on this device yet: we have to wait for the cloud
     try{
-      const snap = await getCloudSnap(library !== 'english');
-      const data = snap.exists() ? snap.data() : null;
+      const view = await getCloudSnap(library !== 'english');
+      const data = view.data;
       try{ if(gateCloudResolve) gateCloudResolve(data); }catch(e){}
       syApplyCloudMeta(data);
-      const libraryData = data ? storedLibrary(data, library) : null;
+      const libraryData = view.layout === 'new' ? (await syLibView(library, null)).cloudLib : data ? storedLibrary(data, library) : null;
       if(libraryData && Array.isArray(libraryData.items)){
         const shaped = syCloudShape(libraryData);
         try{ localStorage.setItem(`${STORAGE_KEY}-${library}`, JSON.stringify(shaped)); syWriteBase(library, shaped); }catch(e){ syMemBase[library] = JSON.stringify(shaped); }
@@ -5146,7 +5630,7 @@ const itemsDocRef = doc(db, "tracker", "items");
     try{ localStorage.setItem(`${STORAGE_KEY}-branding`, JSON.stringify(libraryMeta)); }catch(e){}
     sySetDirty('meta'); const seq = ++dirtySeq.meta;
     try{
-      await syWithTimeout(setDoc(itemsDocRef, {libraryMeta}, {merge: true}), 20000);
+      await syWithTimeout(syPutSettings({libraryMeta}), 20000);
       if(seq === dirtySeq.meta) syClearDirty('meta');
     }catch(e){
       showToast('Saved on this device — will sync when the connection is back');
@@ -5403,16 +5887,17 @@ const itemsDocRef = doc(db, "tracker", "items");
     try{ sessionStorage.setItem(MACHINE_SESSION_FLAG, '1'); }catch(e){}
   }
   async function gatePushCloud(off, t){
-    try{ await setDoc(itemsDocRef, {uiSettings: {gateOff: off, t}}, {merge: true}); return true; }catch(e){ return false; }
+    try{ await syWithTimeout(syPutSettings({uiSettings: {gateOff: off, t}}), 20000); return true; }catch(e){ return false; }
   }
   // runs at start: compares every copy (this device's stores + the cloud), keeps the newest, repairs the rest
   async function gateHeal(){
     const idb = await gateIdbRead();
     let best = gateNewest(gateReadSync(), idb);
-    let cloud = null;
+    let cloud = null, cloudRead = false;
     try{
-      const data = await Promise.race([gateCloudP, new Promise(r => setTimeout(() => r(null), 9000))]);
-      const cs = data && data.uiSettings;
+      const got = await Promise.race([gateCloudP.then(d => ({d})), new Promise(r => setTimeout(() => r(null), 9000))]);
+      cloudRead = !!got;          // the cloud's setting is known (it may have none): only then may this device's go up
+      const data = got && got.d, cs = data && data.uiSettings;
       if(cs && typeof cs.t === 'number') cloud = {off: !!cs.gateOff, t: cs.t};
     }catch(e){}
     const newest = gateNewest(best, cloud);
@@ -5420,7 +5905,7 @@ const itemsDocRef = doc(db, "tracker", "items");
     const local = gateReadSync();
     if(!local || local.t !== newest.t || local.off !== newest.off) gateWriteLocal(newest.off, newest.t);
     if(!idb || idb.t !== newest.t || idb.off !== newest.off) gateIdbWrite(newest.off, newest.t);
-    if(newest.t > 0 && (!cloud || cloud.t !== newest.t || cloud.off !== newest.off)) gatePushCloud(newest.off, newest.t);
+    if(cloudRead && newest.t > 0 && (!cloud || cloud.t !== newest.t || cloud.off !== newest.off)) gatePushCloud(newest.off, newest.t);
     gateRefreshSwitch();
     if(newest.off) gateHideNow();
   }
@@ -5905,7 +6390,21 @@ const itemsDocRef = doc(db, "tracker", "items");
     if(syLastErr) h += '<br>Last problem: ' + escapeHtml((syLastErr.code || 'error') + ' — ' + syLastErr.msg.slice(0, 140));
     // warnings that stay on this screen for as long as the problem lasts (the pop-up message only shows once)
     const warn = [];
-    try{
+    if(syLayout.layout === 'new') try{
+      // one document per title: the largest title, and each library's list (ids, categories, order, marks)
+      const enc = v => new TextEncoder().encode(JSON.stringify(v)).length;
+      let big = 0, list = 0;
+      Object.values(bkCollect().libraries).forEach(L => {
+        L.items.forEach(i => { big = Math.max(big, enc(i)); });
+        list = Math.max(list, enc({ids: L.items.map(i => i.id), categories: L.categories, filterOrder: L.filterOrder}) + 2048);
+      });
+      const bk = Math.round(big / 1024), lk = Math.round(list / 1024), close = bk > 400 || lk > 800;
+      h += '<br>Cloud (one document per title): largest title <b>' + bk.toLocaleString() + ' KB</b>, title list <b>' + lk.toLocaleString() + ' KB</b>, of a 1,024 KB limit (a title is kept on this device above ' + Math.round(SY_TITLE_MAX / 1024) + ' KB)' + (close ? ' \u2014 <b>getting close to the limit</b>' : '');
+      const sizeErr = syLastErr && (syLastErr.code === 'too-big' || syLastErr.code === 'invalid-argument' || /exceeds|too large|size/i.test(syLastErr.msg));
+      if(sizeErr || big > SY_TITLE_MAX) warn.push('<b>A title is too big for the cloud</b>' + (sizeErr ? ' (' + escapeHtml(syLastErr.msg.slice(0, 100)) + ')' : '') + '. Changes to that library stay on this device only and won\u2019t reach your other devices. Download a backup file now to be safe.');
+      else if(close) warn.push('<b>A title or a title list is close to the cloud limit</b> (largest title ' + bk.toLocaleString() + ' KB of ' + Math.round(SY_TITLE_MAX / 1024) + ' KB, title list ' + lk.toLocaleString() + ' KB of 1,024 KB). Download a backup file to be safe.');
+    }catch(e){}
+    else try{
       const bytes = new TextEncoder().encode(JSON.stringify(bkCollect().libraries)).length, kb = Math.round(bytes / 1024);
       h += '<br>Cloud document size (approx.): <b>' + kb.toLocaleString() + ' KB</b> of a 1,024 KB limit' + (kb > 800 ? ' — <b>getting close to the limit</b>' : '');
       const sizeErr = syLastErr && (syLastErr.code === 'invalid-argument' || /exceeds|too large|size/i.test(syLastErr.msg));
@@ -5922,6 +6421,11 @@ const itemsDocRef = doc(db, "tracker", "items");
       else if(mb > 3.5) warn.push('<b>This device\u2019s storage for the app is getting full</b> (' + mb.toFixed(1) + ' MB of about 5 MB). Download a backup file to be safe.');
     }catch(e){}
     h += '</div><button type="button" class="yellow-btn sh-go" id="bkSync" style="margin-top:6px">Sync now</button>';
+    h += '<div class="sh-lbl">Cloud layout</div><div class="sh-meta">' + (syLayout.layout === 'new'
+      ? 'Your libraries are stored one title per document, so they can keep growing. The old single document is kept as it was when you moved, with only a marker added.'
+      : 'Your libraries are stored in one cloud document, which holds at most 1,024 KB. Moving stores one title per document, so they can keep growing. Your other devices follow by themselves once they run this version of the app. Publish the new Firestore rules first.') + '</div>' +
+      (syLayout.layout === 'new' ? '<button type="button" class="yellow-btn sh-go" id="bkCopyBack" style="margin-top:6px">Copy cloud back to the old layout</button>'
+        : '<button type="button" class="yellow-btn sh-go" id="bkMove" style="margin-top:6px">Move cloud to the new layout</button>');
     return warn.map(w => '<div class="sh-warn">' + w + '</div>').join('') + h;
   }
   function bkCollect(){
@@ -6086,6 +6590,18 @@ const itemsDocRef = doc(db, "tracker", "items");
     if(e.target.closest('#bkSync')){
       showToast('Syncing…'); syLoadWaiting();
       Promise.all(['english', 'arabic'].filter(l => l === activeLibrary || libraries[l]).map(l => syReconcile(l, true))).then(() => setTimeout(openBackups, 1500));
+      return;
+    }
+    if(e.target.closest('#bkMove')){
+      if(!confirm('Move your cloud to the new layout?\n\nA backup of both libraries is saved on this device first. The old cloud document is kept, with only a marker added.\n\nUpdate the app on ALL your devices first. A device still on the old version can\u2019t sync after the move until it is updated (its changes stay on the device).\n\nMake sure the new Firestore rules are published.')) return;
+      showToast('Moving the cloud\u2026');
+      syMoveToNew().then(r => { showToast(r.ok ? (r.already ? 'The cloud already uses the new layout' : 'Done \u2014 your libraries now use the new layout') : syMoveMsg(r)); openBackups(); });
+      return;
+    }
+    if(e.target.closest('#bkCopyBack')){
+      if(!confirm('Copy the cloud back to the old single document?\n\nUse this only to go back to an older version of the app. A backup of both libraries is saved on this device first. The old document\u2019s contents are replaced by your libraries as they are now, with everything you changed since the move. The new layout is kept, so you can move again later.')) return;
+      showToast('Copying the cloud back\u2026');
+      syCopyBack().then(r => { showToast(r.ok ? 'Done \u2014 the cloud uses the old layout again' : syMoveMsg(r)); openBackups(); });
       return;
     }
     if(e.target.closest('#bkNow')){ bkSave(activeLibrary, 'saved by you').then(() => { showToast('Backup saved'); openBackups(); }); return; }
