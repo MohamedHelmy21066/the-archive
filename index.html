@@ -787,6 +787,8 @@
 
   /* ---------- Stats ---------- */
   .stats-modal-card{ max-width:640px; }
+  /* taller than the screen on a phone: the Stats window scrolls inside itself, and the page behind stays still */
+  #statsModal .stats-modal-card{ max-height:calc(100vh - 40px); max-height:calc(100dvh - 40px); overflow-y:auto; -webkit-overflow-scrolling:touch; overscroll-behavior:contain; }
   .stats-loading{ font-family:var(--font-mono); font-size:12px; color:var(--ink-dim); padding:40px 0; }
   .stats-row{ display:flex; gap:16px; flex-wrap:wrap; justify-content:center; }
   .flip-card{ width:230px; height:180px; perspective:1000px; cursor:pointer; }
@@ -3032,8 +3034,39 @@ const itemsDocRef = doc(db, "tracker", "items");
     try{
       const r = await fetch(`${TMDB_BASE}/tv/${id}?api_key=${TMDB_KEY}${tmdbLangParam(library)}`);
       if(!r.ok) return null;
-      return await r.json();
+      const d = await r.json();
+      noteSeasonStarts(id, d);
+      return d;
     }catch(e){ return null; }
+  }
+
+  // ---- seasons that haven't started yet (announced for a future date, or announced with no date after the last dated
+  // season — the same rule Finished / Favourites use when they tick for you). Kept on this phone only, never in the cloud:
+  // {tmdbId: {season: 'YYYY-MM-DD' or ''}}, only for shows that have such a season. Used only for counting what has aired.
+  const SEASON_STARTS_KEY = `${STORAGE_KEY}-season-starts`;
+  let seasonStarts = null;
+  function seasonStartsAll(){
+    if(!seasonStarts){ try{ seasonStarts = JSON.parse(localStorage.getItem(SEASON_STARTS_KEY) || '{}') || {}; }catch(e){ seasonStarts = {}; } }
+    return seasonStarts;
+  }
+  function noteSeasonStarts(id, d){
+    if(!id || !d || !Array.isArray(d.seasons)) return;
+    const today = epToday(), real = d.seasons.filter(s => s.season_number > 0);
+    const dated = real.filter(s => s.air_date).map(s => s.season_number);
+    const lastDated = dated.length ? Math.max(...dated) : Infinity;
+    const later = {};
+    real.forEach(s => {
+      if(s.air_date && s.air_date > today) later[s.season_number] = s.air_date;
+      else if(!s.air_date && s.season_number > lastDated) later[s.season_number] = '';
+    });
+    const all = seasonStartsAll(), had = JSON.stringify(all[id] || null);
+    if(Object.keys(later).length) all[id] = later; else delete all[id];
+    if(JSON.stringify(all[id] || null) !== had){ try{ localStorage.setItem(SEASON_STARTS_KEY, JSON.stringify(all)); }catch(e){} }
+  }
+  function seasonNotStarted(item, n){
+    const e = item.tmdbId && seasonStartsAll()[item.tmdbId];
+    if(!e || !(n in e)) return false;
+    return e[n] === '' || e[n] > epToday();
   }
 
   async function tmdbMovieCredits(id, library = activeLibrary){
@@ -3917,14 +3950,19 @@ const itemsDocRef = doc(db, "tracker", "items");
   }
 
   const EP_WATCHED_CATS = ['finished', 'favourite', 'up_to_date', 'stopped'];
+  // only these tick everything for you when a show with nothing ticked moves in (Up to date keeps exactly your ticks)
+  const EP_AUTO_CATS = ['finished', 'favourite'];
   function changeCategory(id, newCat){
     const item = state.items.find(i => i.id === id);
     if(!item || item.category === newCat) return;
-    // Moving a show back out of Finished / Favourites / Up to date / Stopped into a "not watched yet" category (Haven't
-    // started, Next in line, or one of yours): the ticks that the earlier move added for you are taken back. Ticks you made
+    // Moving a show back out of Finished / Favourites / Stopped into a "not watched yet" category (Haven't started,
+    // Next in line, or one of yours): the ticks that the earlier move added for you are taken back. Ticks you made
     // yourself are never removed silently — you're asked first, and Cancel keeps them.
+    // Moving a show out of Up to date never takes any tick away and never asks. Ticks an older version added when the
+    // show went into Up to date become yours at that moment, so no later move can take them away either.
     let clearTicks = false;
-    if(item.type === 'tv' && EP_WATCHED_CATS.includes(item.category) && !EP_WATCHED_CATS.includes(newCat)){
+    if(item.type === 'tv' && item.category === 'up_to_date') delete item.epAuto;
+    else if(item.type === 'tv' && EP_WATCHED_CATS.includes(item.category) && !EP_WATCHED_CATS.includes(newCat)){
       const n = epTickedCount(item);
       if(n > 0){
         if(item.epAuto) clearTicks = true;
@@ -3939,7 +3977,7 @@ const itemsDocRef = doc(db, "tracker", "items");
       if(specials) item.epw['0'] = specials;
       delete item.epAuto;
     }
-    if(item.type === 'tv' && ['finished', 'favourite', 'up_to_date'].includes(newCat) && epTickedCount(item) === 0) epMarkAllAired(item);
+    if(item.type === 'tv' && EP_AUTO_CATS.includes(newCat) && epTickedCount(item) === 0) epMarkAllAired(item);
     if(newCat !== 'favourite' && item.rank){
       // A rank badge only means something inside Favourites — clear it once
       // a title leaves, so it doesn't reappear with a stale rank later.
@@ -4745,14 +4783,14 @@ const itemsDocRef = doc(db, "tracker", "items");
     }
     item.epw = epw;
   }
-  // you moved a show into Finished / Favourites / Up to date with nothing ticked: tick everything that has aired
+  // you moved a show into Finished / Favourites with nothing ticked: tick everything that has aired
   async function epMarkAllAired(item){
     if(!item.tmdbId) return;
     const lib = activeLibrary;
     const d = await epLoadShow(item);
     if(!d || !d.seasons) return;
     // the show may have been moved away again, or ticked by hand, while its details were loading: then do nothing
-    if(!['finished', 'favourite', 'up_to_date'].includes(item.category) || epTickedCount(item) > 0) return;
+    if(!EP_AUTO_CATS.includes(item.category) || epTickedCount(item) > 0) return;
     const lim = epLim(item);
     const specials = item.epw && item.epw['0'];
     item.epw = {};
@@ -4771,7 +4809,11 @@ const itemsDocRef = doc(db, "tracker", "items");
     });
     item.epAuto = true;                       // remembered, so moving the show back can take these ticks back
     persist(lib);
-    if(lib === activeLibrary) renderStats();
+    if(lib === activeLibrary){
+      // the poster was drawn before these ticks arrived: draw its progress again so it agrees with them
+      document.querySelectorAll('.poster-card[data-id="' + item.id + '"]').forEach(c => applyProgress(c, item));
+      renderStats();
+    }
   }
 
   // ---- TMDB helpers for the title page ----
@@ -4887,7 +4929,7 @@ const itemsDocRef = doc(db, "tracker", "items");
     const set = epGet(item, n);
     const key = activeLibrary + '|' + item.tmdbId + '|' + n;
     const cached = dtSeasonCache[key];
-    const aired = cached ? cached.eps.filter(e => e.aired).length : epAired(n, count, epLim(item));
+    const aired = cached ? cached.eps.filter(e => e.aired).length : (seasonNotStarted(item, n) ? 0 : epAired(n, count, epLim(item)));
     return {ticked: set.size, count, aired};
   }
   function dtSeriesState(item){
@@ -6777,6 +6819,7 @@ const itemsDocRef = doc(db, "tracker", "items");
         if(e) return {s: n, e: e.n, name: e.name, sure: true};
         continue;
       }
+      if(seasonNotStarted(item, n)) continue;
       const aired = epAired(n, s.episode_count || 0, epLim(item));
       for(let e = 1; e <= aired; e++) if(!set.has(e)) return {s: n, e, name: '', sure: item.showStatus === 'ended' || !!item.nextEp};
     }
@@ -6799,9 +6842,25 @@ const itemsDocRef = doc(db, "tracker", "items");
     renderStats();
     showToast('Marked S' + String(nx.s).padStart(2, '0') + 'E' + String(nx.e).padStart(2, '0') + ' of \u201c' + item.title + '\u201d as watched');
   }
+  // A row whose next episode isn't confirmed yet (a show still running, with no next episode date from TMDB, whose season
+  // list hasn't been opened): load that season's episode list in the background — the same list the title page uses, or
+  // the copy saved on this phone when offline — and draw the list again. The tick button then shows only if that exact
+  // episode's air date is today or earlier. Each season is tried once per app session.
+  const upConfirmTried = new Set();
+  function upConfirmNext(rows){
+    const lib = activeLibrary;
+    const jobs = rows.filter(x => x.nx && !x.nx.sure && x.i.tmdbId).map(x => ({i: x.i, key: lib + '|' + x.i.tmdbId + '|' + x.nx.s, s: x.nx.s}))
+      .filter(j => !upConfirmTried.has(j.key));
+    if(!jobs.length) return;
+    jobs.forEach(j => upConfirmTried.add(j.key));
+    Promise.all(jobs.map(j => epLoadSeason(j.i, j.s).catch(() => null))).then(res => {
+      if(lib === activeLibrary && res.some(Boolean)) renderUpcoming();
+    });
+  }
   function renderUpcoming(){
     const host = shEl('viewUpcoming');
     const fresh = upNewShows();
+    upConfirmNext(fresh);
     let top = '';
     if(fresh.length){
       top = '<div class="up-group-h">New episodes</div>' + fresh.map(({i, p, nx}) => {
