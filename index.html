@@ -409,7 +409,7 @@
   }
   .archive-search .icon{ color:var(--gold-dim); font-size:14px; }
   .archive-search input{
-    flex:1; background:transparent; border:none; color:var(--ink);
+    flex:1; min-width:0; background:transparent; border:none; color:var(--ink);
     font-family:var(--font-body); font-size:14px;
   }
   .archive-search input::placeholder{ color:var(--ink-faint); }
@@ -985,7 +985,7 @@
   .cat-delete-btn:hover{ color:var(--brick); }
   .cat-add-row{ display:flex; gap:8px; margin-top:10px; }
   .cat-add-row input[type="text"]{
-    flex:1; background:var(--card); border:1px dashed var(--line); border-radius:4px;
+    flex:1; min-width:0; background:var(--card); border:1px dashed var(--line); border-radius:4px;
     color:var(--ink); font-family:var(--font-body); font-size:13px; padding:8px 10px;
   }
   .cat-add-row input[type="text"]:focus{ outline:none; border-color:var(--gold-dim); }
@@ -1042,11 +1042,17 @@
   .controls{ margin:10px auto 0; padding:0 12px; max-width:1200px; }
   main{ max-width:1200px; margin:0 auto; padding:4px 12px 24px; }
   .view{ max-width:1200px; margin:0 auto; }
+  /* nothing inside a screen can ever make the page wider than the phone. (A page that is even a little too wide also lets the
+     phone slide the whole screen up a bit, which hid the top tabs. Hiding the overflow on html/body does not stop that.) */
+  .controls, main, .view{ overflow-x:clip; }
   .filter-row{ gap:8px; margin:6px 0 10px; }
   .filter-pill{ border:0; background:#ececec; color:#000; border-radius:999px; padding:11px 16px; font:700 14px var(--font-display); letter-spacing:.03em; text-transform:uppercase; }
   .filter-pill:hover{ background:#e2e2e2; color:#000; }
   .filter-pill.active{ background:var(--gold); color:#000; }
   .filter-pill .count{ opacity:.55; margin-left:5px; font-weight:600; }
+  /* a very long category name or word goes onto a second line instead of making the page wider than the screen */
+  .filter-pill{ max-width:100%; white-space:normal; }
+  .filter-pill, .cat-section-header, .up-meta, .dt-title, .sh-title{ overflow-wrap:break-word; }
   .archive-search{ background:#fff; border:1px solid #e2e2e2; border-radius:999px; margin:4px 0 12px; }
   .archive-search .icon{ color:#777; }
 
@@ -4692,6 +4698,17 @@ const itemsDocRef = doc(db, "tracker", "items");
     });
   }
 
+  // Stats is open while the library changes (a title removed or brought back by Undo, or a change from another device):
+  // draw it again from what is there now, keeping the scroll position and any card you flipped. It only reads.
+  function refreshOpenStats(){
+    if(statsModal.style.display !== 'flex' || !document.getElementById('tvFlip')) return;   // closed, or still loading (it draws itself when done)
+    const card = statsModal.querySelector('.stats-modal-card'), top = card.scrollTop;
+    const flipped = ['movieFlip', 'tvFlip'].filter(id => document.getElementById(id).classList.contains('flipped'));
+    renderStatsCards();
+    flipped.forEach(id => document.getElementById(id).classList.add('flipped'));
+    card.scrollTop = top;
+  }
+
   async function openStats(){
     statsBody.innerHTML = `<div class="stats-loading">Crunching your numbers…</div>`;
     statsModal.style.display = 'flex';
@@ -7113,6 +7130,7 @@ const itemsDocRef = doc(db, "tracker", "items");
     if(s === 'profile') renderProfile();
     if(s === 'upcoming') renderUpcoming();
     if(s === 'explore') exMarkInLibrary();
+    refreshOpenStats();
     shUpdateEmpty();
   };
   setScreen('shows', 'watch', {noPush: true});
